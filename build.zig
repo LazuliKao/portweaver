@@ -93,9 +93,12 @@ fn addLibuv(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     uv.root_module.addCSourceFiles(.{
         .root = libuv_dep.path(""),
         .files = &.{
+            "src/alloc.c",
+            "src/fs-common.c",
             "src/fs-poll.c",
             "src/idna.c",
             "src/inet.c",
+            "src/net-common.c",
             "src/random.c",
             "src/strscpy.c",
             "src/strtok.c",
@@ -110,6 +113,8 @@ fn addLibuv(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     });
     const os_tag = target.result.os.tag;
     if (os_tag == .windows) {
+        // Zig's MinGW import libraries expose the synchronization APIs here.
+        uv.root_module.linkSystemLibrary("api-ms-win-core-synch-l1-2-0", .{});
         uv.root_module.linkSystemLibrary("ws2_32", .{});
         uv.root_module.linkSystemLibrary("dbghelp", .{});
         uv.root_module.linkSystemLibrary("ole32", .{});

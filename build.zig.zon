@@ -33,12 +33,12 @@
     // internet connectivity.
     .dependencies = .{
         .libuv = .{
-            .url = "git+https://github.com/libuv/libuv?ref=v1.52.1#1cfa32ff59c076ffb6ed735bbc8c18361558661f",
-            .hash = "N-V-__8AACwTRQDmmfDj0GPrcObUmVnktArTdpjkEvRZXTx0",
+            .url = "git+https://github.com/libuv/libuv?ref=v1.53.0#840404ce8ba7cc0204be52389a6cfff9f2c90fb6",
+            .hash = "N-V-__8AAMbsSQDLMewApJUUPUhAYkHQAJ_LWiidOS-bjHJo",
         },
         .asio = .{
-            .url = "git+https://github.com/chriskohlhoff/asio?ref=asio-1-38-2#8806a6803cde7054c3049d3666d3ec36786568c5",
-            .hash = "N-V-__8AAJDq-wD6oU63biQHYWPN4QZ1zr3Jnz-ApkH3kvBN",
+            .url = "git+https://github.com/chriskohlhoff/asio?ref=asio-1-39-0#190a8d8daf1cc62909b4e0c72ff491ba264ca98e",
+            .hash = "N-V-__8AABQvFAH6aJHlerG3C8fr-wPfcJO46ab0UTHDzV7O",
         },
         .liburing = .{
             .url = "git+https://github.com/axboe/liburing?ref=liburing-2.15#d41bf9220ec39277ff235379e9089d9e0fd6c2a5",
