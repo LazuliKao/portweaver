@@ -4,6 +4,29 @@ const types = @import("../config/types.zig");
 
 const NFT_TABLE = "inet portweaver";
 
+// Only interpolate tokens with a known grammar. Free-form UI labels are
+// optional metadata: omit the suffix rather than rejecting a valid project.
+fn safeName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return false;
+    return true;
+}
+
+fn checkedPort(s: []const u8) !void {
+    for (s) |c| if (!std.ascii.isDigit(c) and c != '-') return error.InvalidPort;
+    try types.validatePortString(s);
+}
+
+fn checkedTransport(proto: []const u8, port: []const u8) !void {
+    if (!std.mem.eql(u8, proto, "tcp") and !std.mem.eql(u8, proto, "udp")) return error.InvalidProtocol;
+    try checkedPort(port);
+}
+
+fn checkedDestination(s: []const u8) !void {
+    for (s) |c| if (!std.ascii.isHex(c) and c != '.' and c != ':') return error.InvalidDestination;
+    if (!isIp4(s) and !isIp6(s)) return error.InvalidDestination;
+}
+
 fn runCommandLogged(ctx: anytype, cmd: [*:0]const u8) !void {
     ctx.runCommand(cmd) catch |err| {
         if (ctx.getErrorMsg()) |msg| {
@@ -154,10 +177,12 @@ pub fn addAcceptRule(
     allocator: std.mem.Allocator,
     proto: []const u8,
     port_str: []const u8,
-    remark: []const u8,
+    label: []const u8,
     family: ?types.AddressFamily,
     enable_firewall_stats: bool,
 ) !void {
+    try checkedTransport(proto, port_str);
+    const remark = if (safeName(label)) label else "";
     const family_str = switch (family orelse .any) {
         .any => "any",
         .ipv4 => "ipv4",
@@ -205,10 +230,15 @@ pub fn addNatRule(
     listen_port: []const u8,
     dest_ip: []const u8,
     dest_port: []const u8,
-    remark: []const u8,
+    label: []const u8,
     family: ?types.AddressFamily,
     enable_firewall_stats: bool,
 ) !void {
+    try checkedTransport(proto, listen_port);
+    try checkedPort(dest_port);
+    try checkedDestination(dest_ip);
+    if (!safeName(src_zone)) return error.InvalidZone;
+    const remark = if (safeName(label)) label else "";
     std.log.info("[NFT] SRCNAT {s} dport {s} -> {s}:{s} (preserve-src-ip, remark={s})", .{ proto, listen_port, dest_ip, dest_port, remark });
     const addr_keyword = familyAddrKeyword(family);
 
@@ -253,12 +283,16 @@ pub fn addRedirectRule(
     dest_zone: []const u8,
     dest_ip: []const u8,
     dest_port: []const u8,
-    remark: []const u8,
+    label: []const u8,
     family: ?types.AddressFamily,
     preserve_source_ip: bool,
     enable_firewall_stats: bool,
 ) !void {
-    _ = dest_zone;
+    try checkedTransport(proto, listen_port);
+    try checkedPort(dest_port);
+    try checkedDestination(dest_ip);
+    if (!safeName(src_zone) or !safeName(dest_zone)) return error.InvalidZone;
+    const remark = if (safeName(label)) label else "";
 
     if (family) |fam| {
         if (fam == .ipv6 and isIp4(dest_ip)) {
@@ -466,6 +500,7 @@ pub const CounterStats = struct {
 /// parses the output and returns packet/byte counts.
 /// Returns zero values if the counter does not exist.
 pub fn getCounterStats(ctx: anytype, allocator: std.mem.Allocator, counter_name: []const u8) !CounterStats {
+    if (!safeName(counter_name)) return error.InvalidCounterName;
     const cmd = try std.fmt.allocPrintSentinel(
         allocator,
         "reset counter {s} \"{s}\"",
@@ -633,6 +668,20 @@ test "addAcceptRule generates correct command" {
     try std.testing.expect(std.mem.indexOf(u8, cmd, "tcp dport 80 accept") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "PORTWEAVER_80_tcp_web") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "ip saddr 0.0.0.0/0") != null);
+}
+
+test "nft inputs are validated before commands are emitted" {
+    const a = std.testing.allocator;
+    var mock = MockContext.init(a);
+    defer mock.deinit();
+    try std.testing.expectError(error.InvalidZone, addRedirectRule(&mock, a, "not a zone", "tcp", "80", "lan", "::1", "8080", "", .ipv6, true, true));
+    try std.testing.expectError(error.InvalidDestination, addRedirectRule(&mock, a, "wan", "tcp", "80", "lan", "::1%device", "8080", "", .ipv6, true, true));
+    try std.testing.expectError(error.InvalidPort, addAcceptRule(&mock, a, "tcp", "80\n", "", .ipv4, true));
+    try std.testing.expectEqual(@as(usize, 0), mock.commands.items.len);
+    const label = "办公室 \"web\";\\\n";
+    try addAcceptRule(&mock, a, "tcp", "80", label, .ipv4, false);
+    try std.testing.expectEqual(@as(usize, 1), mock.commands.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, mock.commands.items[0], "accept comment \"PORTWEAVER_80_tcp_\""));
 }
 
 test "addRedirectRule generates correct DNAT command" {
