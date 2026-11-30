@@ -2,6 +2,7 @@
 const build_options = @import("build_options");
 
 test {
+    _ = @import("./impl/fw4_policy.zig");
     if (build_options.rathole_client_mode or build_options.rathole_server_mode) {
         _ = @import("./impl/rathole_forward.zig");
     }

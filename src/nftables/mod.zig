@@ -89,7 +89,7 @@ pub const NftablesContext = struct {
         // Clear output flags (e.g. REVERSEDNS and SERVICE) to prevent slow DNS lookups and resolve UBUS timeouts
         self.setOutputFlags(0) catch {};
 
-        self.runCommand("list table inet portweaver") catch {
+        self.runCommand("list table inet fw4") catch {
             // Table might not exist yet
             return null;
         };

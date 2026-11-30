@@ -528,30 +528,24 @@ pub const ProjectHandle = struct {
         return self.cfg.add_firewall_forward;
     }
 
-    /// Collect nftables counter stats by running a single batch `reset counters`
-    /// command. This avoids output buffer accumulation bugs from sequential reads.
+    /// Collect a read-only snapshot of the project's native firewall counters.
     /// Must be called while lock is held.
     fn collectNftStatsLocked(self: *ProjectHandle) !TrafficStats {
         var stats = TrafficStats{ .bytes_in = 0, .bytes_out = 0, .listen_port = 0, .active_sessions = 0 };
         if (build_options.nftables_mode) {
             var ctx = try nft_mod.NftablesContext.init(self.allocator);
             defer ctx.deinit();
-            try ctx.setJsonOutput();
-
-            // Batch reset ALL counters in one command — single kernel round-trip,
-            // no output buffer accumulation between reads.
-            const cmd: [*:0]const u8 = "reset counters table inet portweaver";
-            ctx.runCommand(cmd) catch return stats;
-            const batch_output = ctx.getOutputMsg() orelse return stats;
+            const data = try nft_fw.snapshot(&ctx, self.allocator);
+            defer data.deinit();
 
             if (self.cfg.port_mappings.len > 0) {
                 for (self.cfg.port_mappings) |mapping| {
-                    collectNftCountersFromBatch(batch_output, mapping.listen_port, mapping.protocol, &stats);
+                    collectNftCountersFromBatch(data.value, self.cfg.section_name, mapping.listen_port, mapping.protocol, &stats);
                 }
             } else {
                 var port_buf: [5]u8 = undefined;
                 const port_str = std.fmt.bufPrint(&port_buf, "{d}", .{self.cfg.listen_port}) catch unreachable;
-                collectNftCountersFromBatch(batch_output, port_str, self.cfg.protocol, &stats);
+                collectNftCountersFromBatch(data.value, self.cfg.section_name, port_str, self.cfg.protocol, &stats);
             }
         }
         return stats;
@@ -564,10 +558,8 @@ pub const ProjectHandle = struct {
 
         var ctx = try nft_mod.NftablesContext.init(allocator);
         defer ctx.deinit();
-        try ctx.setJsonOutput();
-        const cmd: [*:0]const u8 = "reset counters table inet portweaver";
-        ctx.runCommand(cmd) catch return &[_]ForwarderStats{};
-        const batch = ctx.getOutputMsg() orelse return &[_]ForwarderStats{};
+        const data = try nft_fw.snapshot(&ctx, allocator);
+        defer data.deinit();
 
         var stats_list: std.ArrayList(ForwarderStats) = .empty;
         errdefer stats_list.deinit(allocator);
@@ -576,7 +568,7 @@ pub const ProjectHandle = struct {
             for (self.cfg.port_mappings) |mapping| {
                 const port = parsePortPrefix(mapping.listen_port);
                 for (protocolNames(mapping.protocol)) |proto| {
-                    const entry = try buildNftForwarderStats(allocator, batch, mapping.listen_port, proto, port);
+                    const entry = buildNftForwarderStats(data.value, self.cfg.section_name, mapping.listen_port, proto, port);
                     try stats_list.append(allocator, entry);
                 }
             }
@@ -584,7 +576,7 @@ pub const ProjectHandle = struct {
             var port_buf: [5]u8 = undefined;
             const port_str = std.fmt.bufPrint(&port_buf, "{d}", .{self.cfg.listen_port}) catch unreachable;
             for (protocolNames(self.cfg.protocol)) |proto| {
-                const entry = try buildNftForwarderStats(allocator, batch, port_str, proto, self.cfg.listen_port);
+                const entry = buildNftForwarderStats(data.value, self.cfg.section_name, port_str, proto, self.cfg.listen_port);
                 try stats_list.append(allocator, entry);
             }
         }
@@ -608,7 +600,8 @@ pub const ProjectHandleList = std.array_list.Managed(*ProjectHandle);
 /// dstnat counter → bytes_in (inbound traffic), srcnat counter → bytes_out (outbound traffic).
 /// No allocations — counter names are constructed on the stack.
 fn collectNftCountersFromBatch(
-    batch_json: []const u8,
+    batch: std.json.Value,
+    section: []const u8,
     port_str: []const u8,
     protocol: types.Protocol,
     stats: *TrafficStats,
@@ -616,46 +609,28 @@ fn collectNftCountersFromBatch(
     if (!build_options.nftables_mode) return;
 
     for (protocolNames(protocol)) |proto| {
-        // dstnat counter → bytes_in
-        var dstnat_buf: [64]u8 = undefined;
-        const dstnat_name = std.fmt.bufPrint(&dstnat_buf, "pw_{s}_{s}_dstnat", .{ port_str, proto }) catch continue;
-        if (nft_fw.parseNamedCounter(batch_json, dstnat_name)) |cnt| {
-            stats.bytes_in += cnt.bytes;
-        }
-
-        // srcnat counter → bytes_out
-        var srcnat_buf: [64]u8 = undefined;
-        const srcnat_name = std.fmt.bufPrint(&srcnat_buf, "pw_{s}_{s}_srcnat", .{ port_str, proto }) catch continue;
-        if (nft_fw.parseNamedCounter(batch_json, srcnat_name)) |cnt| {
-            stats.bytes_out += cnt.bytes;
-        }
+        const count = nft_fw.policy.counters(batch, section, port_str, proto);
+        stats.bytes_in += count.bytes_in;
+        stats.bytes_out += count.bytes_out;
     }
 }
 
 /// Build a single ForwarderStats entry from nftables counters.
 fn buildNftForwarderStats(
-    allocator: std.mem.Allocator,
-    batch_json: []const u8,
+    batch: std.json.Value,
+    section: []const u8,
     port_str: []const u8,
     proto: []const u8,
     local_port: u16,
-) !ForwarderStats {
-    var entry = ForwarderStats{
+) ForwarderStats {
+    const count = nft_fw.policy.counters(batch, section, port_str, proto);
+    return .{
         .protocol = proto,
         .local_port = local_port,
-        .bytes_in = 0,
-        .bytes_out = 0,
+        .bytes_in = count.bytes_in,
+        .bytes_out = count.bytes_out,
         .active_sessions = 0,
     };
-    const dstnat_name = try std.fmt.allocPrint(allocator, "pw_{s}_{s}_dstnat", .{ port_str, proto });
-    defer allocator.free(dstnat_name);
-    if (nft_fw.parseNamedCounter(batch_json, dstnat_name)) |cnt| entry.bytes_in = cnt.bytes;
-
-    const srcnat_name = try std.fmt.allocPrint(allocator, "pw_{s}_{s}_srcnat", .{ port_str, proto });
-    defer allocator.free(srcnat_name);
-    if (nft_fw.parseNamedCounter(batch_json, srcnat_name)) |cnt| entry.bytes_out = cnt.bytes;
-
-    return entry;
 }
 
 /// Returns the protocol name strings for a Protocol enum value.

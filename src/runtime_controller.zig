@@ -1057,27 +1057,11 @@ fn refreshFirewallRules(allocator: std.mem.Allocator, cfg: *const config.Config)
             std.log.warn("Reload: libnftables not available, skipping nftables rules", .{});
             return false;
         }
-        var ctx = nftables.NftablesContext.init(allocator) catch |err| {
-            std.log.warn("Reload: failed to init nftables context: {any}", .{err});
+        nft_firewall.replace(allocator, cfg.projects) catch |err| {
+            std.log.warn("Reload: failed to replace native fw4 policy: {any}", .{err});
             return false;
         };
-        defer ctx.deinit();
-        nft_firewall.setupTable(&ctx, allocator) catch |err| {
-            std.log.warn("Reload: failed to setup nftables table: {any}", .{err});
-            return false;
-        };
-        nft_firewall.clearRules(&ctx) catch |err| {
-            success = false;
-            std.log.warn("Reload: failed to clear nftables rules: {any}", .{err});
-        };
-        for (cfg.projects) |project| {
-            if (!project.enabled) continue;
-            nft_firewall.applyRulesForProject(&ctx, allocator, project) catch |err| {
-                success = false;
-                std.log.warn("Reload: failed to apply nftables rules for project: {any}", .{err});
-            };
-        }
-        return success;
+        return true;
     }
     if (build_options.uci_mode) {
         const firewall = @import("impl/uci_firewall.zig");

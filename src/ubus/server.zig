@@ -1403,8 +1403,19 @@ fn getNftablesRules(allocator: std.mem.Allocator, request: *RequestContext) !Get
     defer ctx.deinit();
 
     const rules_raw = ctx.listRules() orelse "No rules found or table does not exist";
-    const rules = try allocator.dupe(u8, rules_raw);
-    return .{ .rules = rules };
+    var rules: std.Io.Writer.Allocating = .init(allocator);
+    defer rules.deinit();
+    var lines = std.mem.splitScalar(u8, rules_raw, '\n');
+    var chain: []const u8 = "";
+    while (lines.next()) |line| {
+        const text = std.mem.trim(u8, line, " \t");
+        if (std.mem.startsWith(u8, text, "chain ")) chain = text;
+        if (std.mem.indexOf(u8, text, "comment \"portweaver:v1:") == null) continue;
+        if (chain.len != 0) try rules.writer.print("{s}\n", .{chain});
+        chain = "";
+        try rules.writer.print("  {s}\n", .{text});
+    }
+    return .{ .rules = try rules.toOwnedSlice() };
 }
 
 fn handleRestartProject(allocator: std.mem.Allocator, request: *RequestContext, args: RestartProjectArgs) !RestartProjectResponse {
