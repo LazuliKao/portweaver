@@ -49,6 +49,7 @@ const serialization = @import("serialization.zig");
 const RawJson = serialization.RawJson;
 const wrapHandler = serialization.wrapHandler;
 const process_lock = @import("../process_lock.zig");
+const version_info = @import("../version_info.zig");
 
 const STATUS_RUNNING: [:0]const u8 = "running";
 const STATUS_STOPPED: [:0]const u8 = "stopped";
@@ -164,6 +165,7 @@ const write_rathole_config_policy = [_]c.blobmsg_policy{
 
 const method_names = struct {
     pub const get_status: [:0]const u8 = "get_status";
+    pub const get_version: [:0]const u8 = "get_version";
     pub const list_projects: [:0]const u8 = "list_projects";
     pub const get_loop_topology: [:0]const u8 = "get_loop_topology";
     pub const set_enabled: [:0]const u8 = "set_enabled";
@@ -334,6 +336,14 @@ fn ubusThread(state: *RuntimeState) void {
     }
 
     const commonMethods = [_]c.ubus_method{
+        .{
+            .name = method_names.get_version,
+            .handler = wrapHandler(getVersion, void, null),
+            .mask = 0,
+            .tags = 0,
+            .policy = null,
+            .n_policy = 0,
+        },
         .{
             .name = method_names.get_status,
             .handler = wrapHandler(getStatus, void, null),
@@ -1016,6 +1026,10 @@ fn listProjects(allocator: std.mem.Allocator, request: *RequestContext) !ListPro
 
 fn getLoopTopology(allocator: std.mem.Allocator, request: *RequestContext) !runtime_controller.LoopTopology {
     return request.guard.loopTopology(allocator);
+}
+
+fn getVersion(allocator: std.mem.Allocator, _: *RequestContext) !version_info.VersionInfo {
+    return version_info.collect(allocator);
 }
 
 fn setEnabled(allocator: std.mem.Allocator, request: *RequestContext, args: SetEnabledArgs) !SetEnabledResponse {
