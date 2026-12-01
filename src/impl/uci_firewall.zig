@@ -109,60 +109,6 @@ fn addFirewallAcceptRule(
     }
 }
 
-/// 添加防火墙 NAT 规则
-/// 添加防火墙 NAT 规则（ACCEPT - 禁用地址重写，保留源 IP）
-/// 支持端口范围
-fn addFirewallNat(
-    edit: Edit,
-    allocator: std.mem.Allocator,
-    src_zone: []const u8,
-    proto: []const u8,
-    listen_port_str: []const u8,
-    dest_ip: []const u8,
-    dest_port_str: []const u8,
-    remark: []const u8,
-    project_name: []const u8,
-    family: ?types.AddressFamily,
-) !void {
-    const ctx = edit.context;
-    const fw_pkg = edit.package;
-
-    var section = try fw_pkg.addSection("nat");
-    const sec_name = uci.cStr(section.name() orelse return FirewallError.UciOperationFailed);
-
-    const rule_name = try std.fmt.allocPrint(
-        allocator,
-        "PORTWEAVER_{s}_{s}_{s}",
-        .{ listen_port_str, proto, remark },
-    );
-    defer allocator.free(rule_name);
-
-    try setUciOption(ctx, allocator, "firewall", sec_name, "name", rule_name);
-    try setUciOption(ctx, allocator, "firewall", sec_name, "portweaver_project", project_name);
-    try setUciOption(ctx, allocator, "firewall", sec_name, "src", src_zone);
-
-    var proto_iter = std.mem.splitSequence(u8, proto, ",");
-    while (proto_iter.next()) |p| {
-        try addUciListOption(ctx, allocator, "firewall", sec_name, "proto", p);
-    }
-
-    try setUciOption(ctx, allocator, "firewall", sec_name, "dest_ip", dest_ip);
-    try setUciOption(ctx, allocator, "firewall", sec_name, "dest_port", dest_port_str);
-    try setUciOption(ctx, allocator, "firewall", sec_name, "snat_port", listen_port_str);
-    try setUciOption(ctx, allocator, "firewall", sec_name, "target", "ACCEPT");
-
-    if (family) |f| {
-        const family_str = switch (f) {
-            .ipv4 => "ipv4",
-            .ipv6 => "ipv6",
-            .any => null,
-        };
-        if (family_str) |fs| {
-            try setUciOption(ctx, allocator, "firewall", sec_name, "family", fs);
-        }
-    }
-}
-
 /// 添加防火墙重定向规则 (DNAT)
 /// 支持端口范围
 fn addFirewallRedirectRule(
@@ -177,24 +123,7 @@ fn addFirewallRedirectRule(
     remark: []const u8,
     project_name: []const u8,
     family: ?types.AddressFamily,
-    preserve_source_ip: bool,
 ) !void {
-    // 当需要保留源 IP 时添加 NAT 规则
-    if (preserve_source_ip) {
-        try addFirewallNat(
-            edit,
-            allocator,
-            src_zone,
-            proto,
-            listen_port_str,
-            dest_ip,
-            dest_port_str,
-            remark,
-            project_name,
-            family,
-        );
-    }
-
     const ctx = edit.context;
     const fw_pkg = edit.package;
 
@@ -330,6 +259,12 @@ pub fn replace(
     projects: []const types.Project,
     affected: ?*const std.StringHashMap(void),
 ) !void {
+    // fw4 UCI nat sections cannot match conntrack's original port. Removing
+    // snat_port from the old ACCEPT rule would exempt unrelated connections.
+    for (projects) |project| if (project.enabled and project.add_firewall_forward and project.preserve_source_ip) {
+        std.log.warn("Project '{s}': preserve_source_ip requires use_nftables=1 for firewall forwarding", .{project.section_name});
+        return error.SourcePreservationRequiresNativeFirewall;
+    };
     var ctx = try uci.UciContext.alloc();
     defer ctx.free();
     var fw_pkg = try ctx.load("firewall");
@@ -414,7 +349,6 @@ fn applyFirewallRulesForProject(
                             project.remark,
                             project.section_name,
                             family,
-                            project.preserve_source_ip,
                         );
                     }
                 }
@@ -482,7 +416,6 @@ fn applyFirewallRulesForProject(
                         project.remark,
                         project.section_name,
                         family,
-                        project.preserve_source_ip,
                     );
                 }
             }

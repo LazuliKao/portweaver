@@ -77,7 +77,7 @@ config project 'web'
  option add_firewall_forward 1
  option open_firewall_port 1
  option enable_app_forward 0
- option preserve_source_ip 1
+ option preserve_source_ip 0
 CFG
 ow ubusd &
 for n in $(seq 1 50); do [ ! -S "$r/var/run/ubus/ubus.sock" ] || break; sleep .1; done
@@ -94,6 +94,7 @@ wait "$pid"
 ow uci show firewall | grep -q "portweaver_project='web'"
 nft list table inet fw4 | grep -q 'PORTWEAVER_4200'
 setmode 1
+ow uci set portweaver.web.preserve_source_ip=1; ow uci commit portweaver
 nft add table inet portweaver
 start
 nft list table inet fw4 | grep -q 'portweaver:v1:'
@@ -109,6 +110,13 @@ ow fw4 reload
 for n in $(seq 1 100); do nft list table inet fw4 | grep -q 'portweaver:v1:' && break; sleep .05; done
 nft list table inet fw4 | grep -q 'portweaver:v1:'
 setmode 0
+# A UCI handoff must not silently drop a native source-preservation guarantee.
+kill -HUP "$pid"
+for n in $(seq 1 100); do grep -q SourcePreservationRequiresNativeFirewall "$r/tmp/daemon.log" && break; sleep .05; done
+grep -q SourcePreservationRequiresNativeFirewall "$r/tmp/daemon.log"
+if ow uci show firewall | grep -q portweaver_project; then exit 1; fi
+nft list table inet fw4 | grep -q 'portweaver:v1:'
+ow uci set portweaver.web.preserve_source_ip=0; ow uci commit portweaver
 # Simulate a reload wrapper reporting success without changing the kernel.
 mv "$r/etc/init.d/firewall" "$r/etc/init.d/real-firewall"
 printf '#!/bin/sh\nexit 0\n' >"$r/etc/init.d/firewall"
