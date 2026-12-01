@@ -51,6 +51,10 @@ struct tcp_forwarder
     forwarder_runtime_t *runtime;
     uv_tcp_t server;
     uv_async_t stop_handle;
+    struct tcp_conn_ctx *connections; /* Owned by this listener's loop thread. */
+    uv_tcp_t rejected_client;
+    unsigned int rejects_pending;
+    int rejecting;
     char *target_address;
     uint16_t target_port;
     addr_family_t family;
@@ -93,6 +97,9 @@ typedef struct tcp_conn_ctx
     uv_shutdown_t client_shutdown_req;
     uv_shutdown_t target_shutdown_req;
     struct tcp_forwarder *forwarder;
+    struct tcp_conn_ctx *next;
+    struct tcp_conn_ctx **prev_link;
+    int target_initialized;
     int closed;
     int close_count;
     int expected_close_count;
@@ -200,6 +207,9 @@ static void tcp_write_completed(fwd_write_req_t *fw, int status)
 static void tcp_free_context(tcp_conn_ctx_t *ctx)
 {
     struct tcp_forwarder *fwd = ctx->forwarder;
+    *ctx->prev_link = ctx->next;
+    if (ctx->next)
+        ctx->next->prev_link = ctx->prev_link;
     if (ctx->active_counted)
         __atomic_fetch_sub(&fwd->active_sessions, 1u, __ATOMIC_RELAXED);
     DATA_FREE(fwd, ctx->client_inspection_buffer);
@@ -372,7 +382,7 @@ static int tcp_inspect_data(tcp_conn_ctx_t *ctx, char *data, size_t length, int 
         }
         if (result == TCP_INSPECTION_ALLOW_WAKE && fwd->wol_trigger_mode == TCP_WOL_ON_PROTOCOL)
             tcp_begin_wol_connect(ctx, fwd->wol_wake_delay_ms);
-        else
+        else if (fwd->wol_trigger_mode != TCP_WOL_ON_CONNECT)
             tcp_start_connect(ctx);
         return 0;
     }
@@ -544,9 +554,7 @@ static void tcp_terminate_connection(tcp_conn_ctx_t *ctx)
     ctx->closed = 1;
     ctx->phase = TCP_CONN_CLOSING;
 
-    int close_count = 0;
     uv_read_stop((uv_stream_t *)&ctx->client);
-    uv_read_stop((uv_stream_t *)&ctx->target);
 
     if (ctx->action_timer_initialized && !uv_is_closing((uv_handle_t *)&ctx->action_timer))
     {
@@ -562,16 +570,11 @@ static void tcp_terminate_connection(tcp_conn_ctx_t *ctx)
     if (!uv_is_closing((uv_handle_t *)&ctx->client))
     {
         uv_close((uv_handle_t *)&ctx->client, tcp_conn_close_cb);
-        close_count++;
     }
-    if (!uv_is_closing((uv_handle_t *)&ctx->target))
+    if (ctx->target_initialized && !uv_is_closing((uv_handle_t *)&ctx->target))
     {
         uv_close((uv_handle_t *)&ctx->target, tcp_conn_close_cb);
-        close_count++;
     }
-
-    if (close_count == 0)
-        tcp_maybe_free_context(ctx);
 }
 
 static void tcp_alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf)
@@ -655,6 +658,7 @@ static void tcp_retry_target_close_cb(uv_handle_t *handle)
     if (!ctx)
         return;
     ctx->close_count++;
+    ctx->target_initialized = 0;
     if (ctx->closed)
     {
         tcp_maybe_free_context(ctx);
@@ -670,6 +674,7 @@ static void tcp_retry_target_close_cb(uv_handle_t *handle)
         return;
     }
     ctx->expected_close_count++;
+    ctx->target_initialized = 1;
     ctx->target.data = ctx;
     tcp_schedule_action(ctx, TCP_TIMER_RETRY_DELAY, ctx->forwarder->wol_retry_interval_ms);
 }
@@ -808,6 +813,32 @@ static void tcp_on_connect(uv_connect_t *req, int status)
     }
 }
 
+/* A listener must consume the pending accept even under allocator pressure:
+ * libuv on Unix suspends accept polling until that client is taken. */
+static void tcp_reject_pending(struct tcp_forwarder *fwd);
+
+static void tcp_rejected_close_cb(uv_handle_t *handle)
+{
+    struct tcp_forwarder *fwd = handle->data;
+    fwd->rejecting = 0;
+    tcp_reject_pending(fwd);
+    tcp_forwarder_unref(fwd);
+}
+
+static void tcp_reject_pending(struct tcp_forwarder *fwd)
+{
+    if (fwd->rejecting || !fwd->rejects_pending || uv_is_closing((uv_handle_t *)&fwd->server))
+        return;
+    if (uv_tcp_init(fwd->server.loop, &fwd->rejected_client) != 0)
+        return;
+    fwd->rejecting = 1;
+    fwd->rejects_pending--;
+    tcp_forwarder_ref(fwd);
+    fwd->rejected_client.data = fwd;
+    uv_accept((uv_stream_t *)&fwd->server, (uv_stream_t *)&fwd->rejected_client);
+    uv_close((uv_handle_t *)&fwd->rejected_client, tcp_rejected_close_cb);
+}
+
 static void tcp_on_new_connection(uv_stream_t *server, int status)
 {
     if (status < 0)
@@ -818,7 +849,11 @@ static void tcp_on_new_connection(uv_stream_t *server, int status)
 
     tcp_conn_ctx_t *ctx = (tcp_conn_ctx_t *)DATA_ALLOC(fwd, sizeof(tcp_conn_ctx_t));
     if (!ctx)
+    {
+        fwd->rejects_pending++;
+        tcp_reject_pending(fwd);
         return;
+    }
     
     memset(ctx, 0, sizeof(*ctx));
     ctx->forwarder = fwd;
@@ -834,20 +869,35 @@ static void tcp_on_new_connection(uv_stream_t *server, int status)
     {
         fprintf(stderr, "[tcp_on_new_connection] uv_tcp_init(client) failed: %s\n", uv_strerror(init_rc));
         DATA_FREE(fwd, ctx);
+        fwd->rejects_pending++;
+        tcp_reject_pending(fwd);
         tcp_forwarder_unref(fwd);
         return;
     }
     ctx->client.data = ctx;
+    ctx->expected_close_count = 1;
+    ctx->prev_link = &fwd->connections;
+    ctx->next = fwd->connections;
+    if (ctx->next)
+        ctx->next->prev_link = &ctx->next;
+    fwd->connections = ctx;
+
+    if (uv_accept(server, (uv_stream_t *)&ctx->client) != 0 ||
+        (fwd->max_connections && __atomic_load_n(&fwd->active_sessions, __ATOMIC_RELAXED) >= fwd->max_connections))
+    {
+        tcp_terminate_connection(ctx);
+        return;
+    }
 
     init_rc = uv_tcp_init(loop, &ctx->target);
     if (init_rc != 0)
     {
         fprintf(stderr, "[tcp_on_new_connection] uv_tcp_init(target) failed: %s\n", uv_strerror(init_rc));
-        ctx->expected_close_count = 1;
-        uv_close((uv_handle_t *)&ctx->client, tcp_conn_close_cb);
+        tcp_terminate_connection(ctx);
         return;
     }
     ctx->target.data = ctx;
+    ctx->target_initialized = 1;
     ctx->expected_close_count = 2;
 
     init_rc = uv_timer_init(loop, &ctx->action_timer);
@@ -875,36 +925,23 @@ static void tcp_on_new_connection(uv_stream_t *server, int status)
         ctx->expected_close_count++;
     }
     
-    if (fwd->max_connections > 0 && __atomic_load_n(&fwd->active_sessions, __ATOMIC_RELAXED) >= fwd->max_connections)
+    __atomic_fetch_add(&fwd->active_sessions, 1u, __ATOMIC_RELAXED);
+    ctx->active_counted = 1;
+    if (fwd->wol_trigger_mode == TCP_WOL_ON_CONNECT)
     {
-        uv_accept(server, (uv_stream_t *)&ctx->client);
-        tcp_terminate_connection(ctx);
-        return;
+        int queued = fwd->wol_trigger_cb && fwd->wol_trigger_cb(fwd->first_packet_user_data);
+        if (fwd->first_packet_cb && tcp_start_reading(ctx, 1, 0) != 0)
+            return;
+        tcp_begin_wol_connect(ctx, queued ? fwd->wol_wake_delay_ms : 0);
     }
-    if (uv_accept(server, (uv_stream_t *)&ctx->client) == 0)
+    else if (fwd->wol_trigger_mode == TCP_WOL_ON_PROTOCOL)
     {
-        __atomic_fetch_add(&fwd->active_sessions, 1u, __ATOMIC_RELAXED);
-        ctx->active_counted = 1;
-        if (fwd->wol_trigger_mode == TCP_WOL_ON_CONNECT)
-        {
-            int queued = fwd->wol_trigger_cb && fwd->wol_trigger_cb(fwd->first_packet_user_data);
-            if (fwd->first_packet_cb && tcp_start_reading(ctx, 1, 0) != 0)
-                return;
-            tcp_begin_wol_connect(ctx, queued ? fwd->wol_wake_delay_ms : 0);
-        }
-        else if (fwd->wol_trigger_mode == TCP_WOL_ON_PROTOCOL)
-        {
-            ctx->phase = TCP_CONN_INSPECTING;
-            tcp_start_inspection_timer(ctx);
-            tcp_start_reading(ctx, 1, 0);
-        }
-        else
-            tcp_start_connect(ctx);
+        ctx->phase = TCP_CONN_INSPECTING;
+        tcp_start_inspection_timer(ctx);
+        tcp_start_reading(ctx, 1, 0);
     }
     else
-    {
-        tcp_terminate_connection(ctx);
-    }
+        tcp_start_connect(ctx);
 }
 
 static void tcp_forwarder_close_cb(uv_handle_t *handle)
@@ -915,38 +952,20 @@ static void tcp_forwarder_close_cb(uv_handle_t *handle)
     tcp_forwarder_unref(fwd);
 }
 
-static void tcp_close_walk_cb(uv_handle_t *handle, void *arg)
+static void tcp_close_listener(struct tcp_forwarder *fwd)
 {
-    struct tcp_forwarder *fwd = (struct tcp_forwarder *)arg;
-    if (!handle || uv_is_closing(handle) || !fwd)
-        return;
-
-    if (handle == (uv_handle_t *)&fwd->server || handle == (uv_handle_t *)&fwd->stop_handle)
+    if (!uv_is_closing((uv_handle_t *)&fwd->server))
     {
         tcp_forwarder_ref(fwd);
-        uv_close(handle, tcp_forwarder_close_cb);
-        return;
+        uv_close((uv_handle_t *)&fwd->server, tcp_forwarder_close_cb);
     }
-
-    if (handle->type == UV_TCP)
+    if (!uv_is_closing((uv_handle_t *)&fwd->stop_handle))
     {
-        tcp_conn_ctx_t *ctx = (tcp_conn_ctx_t *)handle->data;
-        if (ctx && ctx->forwarder == fwd)
-        {
-            tcp_terminate_connection(ctx);
-            return;
-        }
+        tcp_forwarder_ref(fwd);
+        uv_close((uv_handle_t *)&fwd->stop_handle, tcp_forwarder_close_cb);
     }
-
-    if (handle->type == UV_TIMER)
-    {
-        tcp_conn_ctx_t *ctx = (tcp_conn_ctx_t *)handle->data;
-        if (ctx && ctx->forwarder == fwd)
-        {
-            tcp_terminate_connection(ctx);
-        }
-        return;
-    }
+    for (tcp_conn_ctx_t *ctx = fwd->connections; ctx; ctx = ctx->next)
+        tcp_terminate_connection(ctx);
 }
 
 static void tcp_stop_cb(uv_async_t *handle)
@@ -955,11 +974,7 @@ static void tcp_stop_cb(uv_async_t *handle)
     if (!fwd)
         return;
 
-    uv_loop_t *loop = forwarder_runtime_get_loop(fwd->runtime);
-    if (loop)
-    {
-        uv_walk(loop, tcp_close_walk_cb, fwd);
-    }
+    tcp_close_listener(fwd);
 }
 
 static void set_forwarder_error(int *out_error, int error_code)
@@ -1159,22 +1174,7 @@ void tcp_forwarder_destroy(tcp_forwarder_t *forwarder)
     
     forwarder->destroy_requested = 1;
     
-    if (!uv_is_closing((uv_handle_t *)&forwarder->server))
-    {
-        tcp_forwarder_ref(forwarder);
-        uv_close((uv_handle_t *)&forwarder->server, tcp_forwarder_close_cb);
-    }
-    if (!uv_is_closing((uv_handle_t *)&forwarder->stop_handle))
-    {
-        tcp_forwarder_ref(forwarder);
-        uv_close((uv_handle_t *)&forwarder->stop_handle, tcp_forwarder_close_cb);
-    }
-    
-    uv_loop_t *loop = forwarder_runtime_get_loop(forwarder->runtime);
-    if (loop)
-    {
-        uv_walk(loop, tcp_close_walk_cb, forwarder);
-    }
+    tcp_close_listener(forwarder);
         
     // Release the owner reference
     tcp_forwarder_unref(forwarder);

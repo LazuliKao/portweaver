@@ -44,6 +44,9 @@ struct udp_forwarder
     addr_family_t family;
     int started;
     int stop_requested;
+    /* One byte is enough to consume and drop a datagram under OOM. Returning
+     * an empty buffer would leave a readable socket spinning on UV_ENOBUFS. */
+    char discard_byte;
     struct udp_client_session *sessions;
     struct udp_client_session *session_hash[UDP_SESSION_HASH_SIZE];
     struct sockaddr_storage cached_dest_addr;
@@ -221,6 +224,7 @@ static void udp_server_alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_b
         struct udp_forwarder *fwd = (struct udp_forwarder *)handle->data;
         buf->base = (char *)DATA_ALLOC(fwd, suggested_size);
         buf->len = (unsigned int)suggested_size;
+        if (!buf->base) *buf = uv_buf_init(&fwd->discard_byte, 1);
         return;
     }
     buf->base = NULL;
@@ -236,6 +240,7 @@ static void udp_session_alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_
         {
             buf->base = (char *)DATA_ALLOC(session->fwd, suggested_size);
             buf->len = (unsigned int)suggested_size;
+            if (!buf->base) *buf = uv_buf_init(&session->fwd->discard_byte, 1);
             return;
         }
     }
@@ -262,6 +267,7 @@ static void udp_session_on_recv(uv_udp_t *handle, ssize_t nread, const uv_buf_t 
 {
     udp_client_session_t *session = (udp_client_session_t *)handle->data;
 
+    if (buf->base == &session->fwd->discard_byte) return;
     if ((flags & UV_UDP_PARTIAL) != 0)
     {
         if (buf->base)
@@ -453,6 +459,7 @@ static void udp_on_recv(uv_udp_t *handle, ssize_t nread, const uv_buf_t *buf,
 {
     struct udp_forwarder *fwd = (struct udp_forwarder *)handle->data;
 
+    if (buf->base == &fwd->discard_byte) return;
     if ((flags & UV_UDP_PARTIAL) != 0)
     {
         if (buf->base)

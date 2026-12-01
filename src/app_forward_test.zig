@@ -1341,9 +1341,51 @@ test "app forward: UDP max connections caps distinct clients" {
     }
     try testing.expectEqual(@as(u32, 2), forwarder.getStats().active_sessions);
 
+    // Retiring a sibling TCP listener must not touch UDP session timers.
+    const sibling = try createTcpForwarderOnRuntime(alloc, &handle, &runtime, listen_port, target_port);
+    destroyTcpForwarderOnRuntime(&runtime, sibling);
+    try client1.send(io, &server_address, "still active");
     for (0..8) |_| try overflow_client.send(io, &server_address, "overflow");
     compat.sleepNanos(50 * std.time.ns_per_ms);
     try testing.expectEqual(@as(u32, 2), forwarder.getStats().active_sessions);
+}
+
+test "app forward: libuv allocation rejection leaves listener available" {
+    if (@import("build_options").forward_backend != .libuv) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const io = compat.io();
+    const port = testListenPort(97, 0);
+    const target = testTargetPort(97, 0);
+    var handle = try makeSinglePortHandle(alloc, 97, .tcp, port, target);
+    defer cleanupProjectHandle(&handle);
+    var failing = ThreadSafeFailingAllocator.init(alloc, std.math.maxInt(usize));
+    var runtime = loop_manager.LoopRuntime.init(failing.allocator());
+    try runtime.start();
+    defer runtime.deinit();
+    const fwd = try createTcpForwarderOnRuntime(alloc, &handle, &runtime, port, target);
+    defer destroyTcpForwarderOnRuntime(&runtime, fwd);
+    var start = TcpRunContext{ .handle = &handle, .runtime = &runtime, .forwarder = fwd };
+    tcpStartThread(&start);
+    try testing.expect(start.start_error == null);
+    var target_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", target);
+    var server = try target_addr.listen(io, .{ .reuse_address = true, .mode = .stream, .protocol = .tcp });
+    defer server.deinit(io);
+    failing.lock();
+    failing.fail_index = failing.index;
+    failing.unlock();
+    var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    const first = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer first.close(io);
+    const second = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer second.close(io);
+    for (0..100) |_| {
+        if (fwd.getStats().active_sessions == 1) break;
+        compat.sleepNanos(10 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), fwd.getStats().active_sessions);
+    failing.lock();
+    defer failing.unlock();
+    try testing.expect(failing.has_induced_failure);
 }
 
 test "app forward: TCP max connections rejects excess clients" {
