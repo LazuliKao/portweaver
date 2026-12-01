@@ -112,6 +112,7 @@ pub fn shouldExitForTakeover() bool {
 pub const WaitResult = enum {
     shutdown,
     reload,
+    firewall,
 };
 
 /// Blocks until the process should shut down or reload configuration.
@@ -149,6 +150,7 @@ pub fn waitForEvent() WaitResult {
         while (true) {
             if (shutdown_requested) return .shutdown;
             if (reload_requested.swap(false, .acq_rel)) return .reload;
+            if (firewall_requested.swap(false, .acq_rel)) return .firewall;
             shutdown_cond.waitUncancelable(compat.io(), &shutdown_mutex);
         }
     }
@@ -179,6 +181,14 @@ pub fn requestReload() void {
 }
 
 var shutdown_mutex: std.Io.Mutex = .init;
+var firewall_requested = std.atomic.Value(bool).init(false);
+
+pub fn requestFirewallRefresh() void {
+    shutdown_mutex.lockUncancelable(compat.io());
+    defer shutdown_mutex.unlock(compat.io());
+    firewall_requested.store(true, .release);
+    shutdown_cond.broadcast(compat.io());
+}
 var shutdown_cond: std.Io.Condition = .init;
 var shutdown_requested: bool = false;
 var reload_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);

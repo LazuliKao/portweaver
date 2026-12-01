@@ -162,21 +162,43 @@ const Policy = struct {
 /// Build a single nft JSON transaction. `a` must be a scratch arena; the result
 /// and intermediate structures are owned by it. No kernel changes during rendering.
 pub fn render(a: A, snapshot: S, projects: []const types.Project) ![:0]const u8 {
+    return renderHandoff(a, snapshot, projects, &.{});
+}
+
+pub fn renderHandoff(a: A, snapshot: S, projects: []const types.Project, uci_names: []const S) ![:0]const u8 {
     const root = try std.json.parseFromSliceLeaky(V, a, snapshot, .{});
     const objects = field(root, "nftables");
     if (objects != .array) return error.InvalidRuleset;
     var p = Policy{ .a = a, .objects = objects.array.items, .allows = Expr.init(a), .fallback = Expr.init(a) };
     var commands = Expr.init(a);
+    // Idempotently retire the legacy base chains in this same transaction.
+    const legacy = .{ .table = .{ .family = "inet", .name = "portweaver" } };
+    try commands.append(try node(a, .{ .add = legacy }));
+    try commands.append(try node(a, .{ .delete = legacy }));
     for (p.objects) |o| {
         const r = field(o, "rule");
         const comment = field(r, "comment");
-        if (comment != .string or !std.mem.startsWith(u8, comment.string, owner)) continue;
-        for (hooks) |chain| if (eq(field(r, "chain"), chain)) {
-            const handle = field(r, "handle");
-            if (handle != .integer) return error.MissingRuleHandle;
-            try commands.append(try node(a, .{ .delete = .{ .rule = .{ .family = "inet", .table = "fw4", .chain = chain, .handle = handle } } }));
-            break;
-        };
+        if (comment != .string) continue;
+        const chain = field(r, "chain");
+        if (chain != .string) continue;
+        var owned = false;
+        if (std.mem.startsWith(u8, comment.string, owner)) {
+            for (hooks) |hook| if (eq(chain, hook)) {
+                owned = true;
+                break;
+            };
+        } else for (uci_names) |name| {
+            if (!std.mem.startsWith(u8, comment.string, name)) continue;
+            const suffix = comment.string[name.len..];
+            if (suffix.len == 0 or std.mem.eql(u8, suffix, " (reflection)")) {
+                owned = true;
+                break;
+            }
+        }
+        if (!owned) continue;
+        const handle = field(r, "handle");
+        if (handle != .integer) return error.MissingRuleHandle;
+        try commands.append(try node(a, .{ .delete = .{ .rule = .{ .family = "inet", .table = "fw4", .chain = chain, .handle = handle } } }));
     }
     for (projects) |project| {
         if (!project.enabled or (!project.open_firewall_port and !project.add_firewall_forward)) continue;
@@ -236,4 +258,28 @@ test "fw4 policy retains zone predicates and rejects incomplete snapshots" {
     const result = try render(a, fixture, &.{project});
     for ([_]S{ "pppoe-wan", "br-lan", "10.0.0.0", "proto-dst", "zone-guard", "srcnat", "4200" }) |s| try std.testing.expect(std.mem.indexOf(u8, result, s) != null);
     try std.testing.expectError(error.ZoneNotDispatched, render(a, "{\"nftables\":[]}", &.{project}));
+}
+
+test "fw4 treats labels and zone names as data and validates typed fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const snapshot = "{\"nftables\":[]}";
+    const label = "引号\"\\;\n两行";
+    var project = types.Project{ .section_name = label, .remark = label, .open_firewall_port = true, .add_firewall_forward = false, .listen_port = 1234, .target_address = "127.0.0.1", .target_port = 80 };
+    const batch = try render(a, snapshot, &.{project});
+    const parsed = try std.json.parseFromSliceLeaky(V, a, batch, .{});
+    try std.testing.expect(field(parsed, "nftables") == .array);
+    try std.testing.expect(std.mem.indexOf(u8, batch, "引号") == null);
+    project.add_firewall_forward = true;
+    project.target_address = "bad address";
+    try std.testing.expectError(error.InvalidDestination, render(a, snapshot, &.{project}));
+    project.target_address = "2001:db8::2";
+    project.family = .ipv4;
+    try std.testing.expectError(error.DestinationFamilyMismatch, render(a, snapshot, &.{project}));
+    project.family = .ipv6;
+    project.target_port = 80;
+    project.dest_zones = &.{label};
+    try std.testing.expectError(error.ZoneNotDispatched, render(a, snapshot, &.{project}));
+    try std.testing.expectError(error.InvalidPort, port(a, "80;"));
 }

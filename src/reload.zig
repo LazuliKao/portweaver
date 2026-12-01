@@ -20,10 +20,21 @@ extern "c" fn file_watcher_start(path: [*:0]const u8, callback: *const fn (?*any
 extern "c" fn file_watcher_stop(handle: ?*anyopaque) void;
 
 var watcher_handle: ?*anyopaque = null;
+var fw4_watcher: ?*anyopaque = null;
+extern "c" fn fw4_watcher_start(callback: *const fn (?*anyopaque) callconv(.c) void) ?*anyopaque;
+
+fn onFw4Changed(_: ?*anyopaque) callconv(.c) void {
+    process_lock.requestFirewallRefresh();
+}
 
 /// Main-thread lifecycle query; failed/unsupported watchers do not keep alive.
 pub fn isWatching() bool {
-    return watcher_handle != null;
+    if (watcher_handle != null) return true;
+    if (fw4_watcher == null) return false;
+    const runtime = controller orelse return false;
+    var guard = runtime.acquire();
+    defer guard.release();
+    return guard.useNftables();
 }
 
 fn onFileChanged(user_data: ?*anyopaque) callconv(.c) void {
@@ -72,9 +83,15 @@ pub fn init(
     config_source = source;
     config_path = path;
     startWatcher();
+    if (build_options.nftables_mode and @import("builtin").os.tag == .linux) {
+        fw4_watcher = fw4_watcher_start(onFw4Changed);
+        if (fw4_watcher == null) std.log.warn("Unable to watch fw4 reloads", .{});
+    }
 }
 
 pub fn deinit() void {
+    if (fw4_watcher) |w| file_watcher_stop(w);
+    fw4_watcher = null;
     stopWatcher();
     controller = null;
     allocator = null;

@@ -247,6 +247,10 @@ pub const RuntimeController = struct {
         try self.createInitialHandlesLocked();
         if (rathole_enabled) try rathole_forward.apply_config(self.allocator, &self.current_config);
         self.firewall_config_applied = refreshFirewallRules(self.allocator, &self.current_config);
+        if (!self.firewall_config_applied) {
+            self.last_apply.status = .degraded;
+            self.last_apply.failed_components += 1;
+        }
         if (build_options.ddns_mode) {
             ddns_manager.applyConfig(self.allocator, self.current_config.ddns_configs) catch |err| {
                 std.log.warn("Failed to apply DDNS configuration: {any}", .{err});
@@ -283,6 +287,18 @@ pub const RuntimeController = struct {
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
         return self.current_config.watch;
+    }
+
+    pub fn refreshNativeFirewall(self: *RuntimeController) void {
+        self.mutex.lockUncancelable(compat.io());
+        defer self.mutex.unlock(compat.io());
+        if (!self.current_config.use_nftables) return;
+        const ok = refreshFirewallRules(self.allocator, &self.current_config);
+        if (self.last_apply.status != .rejected and ok != self.firewall_config_applied) {
+            if (ok) self.last_apply.failed_components -|= 1 else self.last_apply.failed_components += 1;
+            self.last_apply.status = if (self.last_apply.failed_components + self.last_apply.failed_projects == 0) .success else .degraded;
+        }
+        self.firewall_config_applied = ok;
     }
 
     pub fn acquire(self: *RuntimeController) Guard {
@@ -462,10 +478,6 @@ pub const RuntimeController = struct {
         if (build_options.frps_mode) frps_failed = releaseFrpsNodes(old_cfg, new_cfg) != 0;
         if (rathole_enabled) rathole_forward.stop_changed(old_cfg, new_cfg);
 
-        const firewall_released = !self.firewall_config_applied or
-            releaseFirewallRules(self.allocator, old_cfg, new_cfg, &plan.firewall_affected);
-        var firewall_failed = !firewall_released;
-
         for (self.handles.items, 0..) |handle, old_index| {
             if (plan.old_matched[old_index]) continue;
             std.log.info("Reload: removing project {d} ({s})", .{ old_index + 1, handle.cfg.remark });
@@ -523,14 +535,12 @@ pub const RuntimeController = struct {
 
         if (build_options.frps_mode) frps_failed = activateFrpsNodes(self.allocator, old_cfg, new_cfg) != 0 or frps_failed;
         if (rathole_enabled) rathole_failed = rathole_forward.start_changed(self.allocator, new_cfg) != 0;
-        const firewall_applied = if (!self.firewall_config_applied)
-            refreshFirewallRules(self.allocator, new_cfg)
+        const full_firewall = !self.firewall_config_applied or old_cfg.use_nftables != new_cfg.use_nftables;
+        self.firewall_config_applied = if (full_firewall or new_cfg.use_nftables or plan.firewall_affected.count() != 0)
+            applyFirewall(self.allocator, new_cfg, if (full_firewall) null else &plan.firewall_affected, full_firewall)
         else
-            firewall_released and activateFirewallRules(self.allocator, old_cfg, new_cfg, &plan.firewall_affected);
-        if (!firewall_applied) {
-            firewall_failed = true;
-        }
-        self.firewall_config_applied = firewall_applied;
+            true;
+        const firewall_failed = !self.firewall_config_applied;
         if (build_options.ddns_mode) {
             ddns_manager.applyConfig(self.allocator, new_cfg.ddns_configs) catch |err| {
                 ddns_failed = true;
@@ -1049,7 +1059,14 @@ fn startForwardingForHandle(handle: *project_status.ProjectHandle, runtime_manag
 }
 
 fn refreshFirewallRules(allocator: std.mem.Allocator, cfg: *const config.Config) bool {
-    var success = true;
+    return applyFirewall(allocator, cfg, null, false);
+}
+
+fn applyFirewall(allocator: std.mem.Allocator, cfg: *const config.Config, affected: ?*const StringSet, handoff: bool) bool {
+    if (cfg.use_nftables and !build_options.nftables_mode) {
+        std.log.warn("Native firewall requested but not compiled in", .{});
+        return false;
+    }
     if (build_options.nftables_mode and cfg.use_nftables) {
         const nftables = @import("nftables/mod.zig");
         const nft_firewall = @import("impl/nft_firewall.zig");
@@ -1065,83 +1082,27 @@ fn refreshFirewallRules(allocator: std.mem.Allocator, cfg: *const config.Config)
     }
     if (build_options.uci_mode) {
         const firewall = @import("impl/uci_firewall.zig");
-        const uci = @import("uci/mod.zig");
-        var uci_ctx = uci.UciContext.alloc() catch |err| {
-            std.log.warn("Reload: failed to alloc UCI context: {any}", .{err});
+        firewall.replace(allocator, cfg.projects, affected) catch |err| {
+            std.log.warn("Failed to prepare UCI firewall replacement: {}", .{err});
             return false;
         };
-        defer uci_ctx.free();
-        firewall.clearFirewallRules(uci_ctx, allocator) catch |err| {
-            success = false;
-            std.log.warn("Reload: failed to clear firewall rules: {any}", .{err});
+        firewall.reloadFirewall(allocator) catch |err| {
+            std.log.warn("Reload: failed to reload firewall: {any}", .{err});
+            return false;
         };
-        for (cfg.projects) |project| {
-            if (!project.enabled) continue;
-            firewall.applyFirewallRulesForProject(uci_ctx, allocator, project) catch |err| {
-                success = false;
-                std.log.warn("Reload: failed to apply firewall rules: {any}", .{err});
+        if (build_options.nftables_mode and affected == null and @import("nftables/mod.zig").isLoaded()) {
+            @import("impl/nft_firewall.zig").finishUciHandoff(allocator) catch |err| {
+                std.log.warn("UCI handoff incomplete: {}", .{err});
+                return false;
             };
         }
-        firewall.reloadFirewall(allocator) catch |err| {
-            success = false;
-            std.log.warn("Reload: failed to reload firewall: {any}", .{err});
+    } else if (build_options.nftables_mode and handoff) {
+        @import("impl/nft_firewall.zig").replace(allocator, &.{}) catch |err| {
+            std.log.warn("Failed to retire native policy: {}", .{err});
+            return false;
         };
     }
-    return success;
-}
-
-fn releaseFirewallRules(
-    allocator: std.mem.Allocator,
-    old_cfg: *const config.Config,
-    new_cfg: *const config.Config,
-    affected: *const StringSet,
-) bool {
-    if (!build_options.uci_mode or old_cfg.use_nftables or new_cfg.use_nftables or affected.count() == 0) return true;
-    const firewall = @import("impl/uci_firewall.zig");
-    const uci = @import("uci/mod.zig");
-    var uci_ctx = uci.UciContext.alloc() catch |err| {
-        std.log.warn("Reload: failed to allocate UCI context for firewall release: {any}", .{err});
-        return false;
-    };
-    defer uci_ctx.free();
-    firewall.clearFirewallRulesForProjects(uci_ctx, allocator, affected) catch |err| {
-        std.log.warn("Reload: failed to release changed firewall rules: {any}", .{err});
-        return false;
-    };
     return true;
-}
-
-fn activateFirewallRules(
-    allocator: std.mem.Allocator,
-    old_cfg: *const config.Config,
-    new_cfg: *const config.Config,
-    affected: *const StringSet,
-) bool {
-    if (old_cfg.use_nftables != new_cfg.use_nftables or new_cfg.use_nftables) {
-        return refreshFirewallRules(allocator, new_cfg);
-    }
-    if (!build_options.uci_mode or affected.count() == 0) return true;
-
-    const firewall = @import("impl/uci_firewall.zig");
-    const uci = @import("uci/mod.zig");
-    var uci_ctx = uci.UciContext.alloc() catch |err| {
-        std.log.warn("Reload: failed to allocate UCI context for firewall activation: {any}", .{err});
-        return false;
-    };
-    defer uci_ctx.free();
-    var success = true;
-    for (new_cfg.projects) |project| {
-        if (!project.enabled or !affected.contains(project.section_name)) continue;
-        firewall.applyFirewallRulesForProject(uci_ctx, allocator, project) catch |err| {
-            success = false;
-            std.log.warn("Reload: failed to apply firewall rules for project {s}: {any}", .{ project.section_name, err });
-        };
-    }
-    firewall.reloadFirewall(allocator) catch |err| {
-        success = false;
-        std.log.warn("Reload: failed to reload firewall: {any}", .{err});
-    };
-    return success;
 }
 
 fn releaseFrpsNodes(old_cfg: *const config.Config, new_cfg: *const config.Config) u32 {

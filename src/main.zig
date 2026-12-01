@@ -208,6 +208,7 @@ pub fn main(init: std.process.Init) !void {
         while (true) {
             const event = process_lock.waitForEvent();
             switch (event) {
+                .firewall => runtime.refreshNativeFirewall(),
                 .shutdown => {
                     if (process_lock.shouldExitForTakeover()) {
                         std.log.info("PortWeaver takeover requested. Stopping services cleanly...", .{});

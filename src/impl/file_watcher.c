@@ -18,15 +18,17 @@ struct file_watcher {
     file_watcher_cb_t callback;
     void *user_data;
     uv_thread_t thread;
+    const char *basename;
     char path[1];
 };
 
 static void fs_event_cb(uv_fs_event_t *handle, const char *filename, int events, int status) {
-    (void)filename;
     if (status < 0) return;
-    if (!(events & UV_CHANGE)) return;
-
     struct file_watcher *w = handle->data;
+    if (w->basename) {
+        if (filename && strcmp(filename, w->basename) != 0) return;
+        if (!(events & (UV_RENAME | UV_CHANGE))) return;
+    } else if (!(events & UV_CHANGE)) return;
     if (w && w->callback) {
         w->callback(w->user_data);
     }
@@ -54,12 +56,13 @@ static void watcher_thread(void *arg) {
     uv_loop_close(&w->loop);
 }
 
-void *file_watcher_start(const char *path, file_watcher_cb_t callback, void *user_data) {
+static void *watch_start(const char *path, const char *basename, file_watcher_cb_t callback, void *user_data) {
     size_t path_len = strlen(path);
     struct file_watcher *w = calloc(1, sizeof(*w) + path_len);
     if (!w) return NULL;
 
     w->callback = callback;
+    w->basename = basename;
     w->user_data = user_data;
     memcpy(w->path, path, path_len + 1);
 
@@ -100,6 +103,15 @@ void *file_watcher_start(const char *path, file_watcher_cb_t callback, void *use
     }
 
     return w;
+}
+
+void *file_watcher_start(const char *path, file_watcher_cb_t callback, void *user_data) {
+    return watch_start(path, NULL, callback, user_data);
+}
+
+/* Watch the directory: fw4 unlinks and recreates this file on each reload. */
+void *fw4_watcher_start(file_watcher_cb_t callback) {
+    return watch_start("/var/run", "fw4.state", callback, NULL);
 }
 
 void file_watcher_stop(void *handle) {

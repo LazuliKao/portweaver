@@ -55,8 +55,10 @@ fn addUciListOption(
 
 /// 添加防火墙接受规则 (firewall rule)
 /// 支持端口范围如 "8080-8090" 或单个端口如 "8080"
-pub fn addFirewallAcceptRule(
-    ctx: uci.UciContext,
+const Edit = struct { context: uci.UciContext, package: uci.UciPackage };
+
+fn addFirewallAcceptRule(
+    edit: Edit,
     allocator: std.mem.Allocator,
     proto: []const u8,
     port_str: []const u8,
@@ -64,8 +66,8 @@ pub fn addFirewallAcceptRule(
     project_name: []const u8,
     family: ?types.AddressFamily,
 ) !void {
-    var fw_pkg = try ctx.load("firewall");
-    defer fw_pkg.unload() catch {};
+    const ctx = edit.context;
+    const fw_pkg = edit.package;
 
     // 添加一个新的 rule section
     var section = try fw_pkg.addSection("rule");
@@ -105,16 +107,13 @@ pub fn addFirewallAcceptRule(
             try setUciOption(ctx, allocator, "firewall", sec_name, "family", fs);
         }
     }
-
-    const overwrite = false;
-    try fw_pkg.commit(overwrite);
 }
 
 /// 添加防火墙 NAT 规则
 /// 添加防火墙 NAT 规则（ACCEPT - 禁用地址重写，保留源 IP）
 /// 支持端口范围
-pub fn addFirewallNat(
-    ctx: uci.UciContext,
+fn addFirewallNat(
+    edit: Edit,
     allocator: std.mem.Allocator,
     src_zone: []const u8,
     proto: []const u8,
@@ -125,8 +124,8 @@ pub fn addFirewallNat(
     project_name: []const u8,
     family: ?types.AddressFamily,
 ) !void {
-    var fw_pkg = try ctx.load("firewall");
-    defer fw_pkg.unload() catch {};
+    const ctx = edit.context;
+    const fw_pkg = edit.package;
 
     var section = try fw_pkg.addSection("nat");
     const sec_name = uci.cStr(section.name() orelse return FirewallError.UciOperationFailed);
@@ -162,15 +161,12 @@ pub fn addFirewallNat(
             try setUciOption(ctx, allocator, "firewall", sec_name, "family", fs);
         }
     }
-
-    const overwrite = false;
-    try fw_pkg.commit(overwrite);
 }
 
 /// 添加防火墙重定向规则 (DNAT)
 /// 支持端口范围
-pub fn addFirewallRedirectRule(
-    ctx: uci.UciContext,
+fn addFirewallRedirectRule(
+    edit: Edit,
     allocator: std.mem.Allocator,
     src_zone: []const u8,
     proto: []const u8,
@@ -186,7 +182,7 @@ pub fn addFirewallRedirectRule(
     // 当需要保留源 IP 时添加 NAT 规则
     if (preserve_source_ip) {
         try addFirewallNat(
-            ctx,
+            edit,
             allocator,
             src_zone,
             proto,
@@ -199,8 +195,8 @@ pub fn addFirewallRedirectRule(
         );
     }
 
-    var fw_pkg = try ctx.load("firewall");
-    defer fw_pkg.unload() catch {};
+    const ctx = edit.context;
+    const fw_pkg = edit.package;
 
     // 添加 redirect section
     var section = try fw_pkg.addSection("redirect");
@@ -241,15 +237,12 @@ pub fn addFirewallRedirectRule(
             try setUciOption(ctx, allocator, "firewall", sec_name, "family", fs);
         }
     }
-
-    const overwrite = false;
-    try fw_pkg.commit(overwrite);
 }
 
 /// 清理所有 PORTWEAVER 相关的防火墙规则
-pub fn clearFirewallRules(ctx: uci.UciContext, allocator: std.mem.Allocator) !void {
-    var fw_pkg = try ctx.load("firewall");
-    defer fw_pkg.unload() catch {};
+fn clearFirewallRules(edit: Edit, allocator: std.mem.Allocator, affected: ?*const std.StringHashMap(void)) !bool {
+    const ctx = edit.context;
+    const fw_pkg = edit.package;
 
     var sections_to_delete = std.array_list.Managed([]const u8).init(allocator);
     defer {
@@ -265,12 +258,14 @@ pub fn clearFirewallRules(ctx: uci.UciContext, allocator: std.mem.Allocator) !vo
         var opt_it = sec.options();
         while (opt_it.next()) |opt| {
             const opt_name = uci.cStr(opt.name());
-            if (std.mem.eql(u8, opt_name, "name")) {
+            if (std.mem.eql(u8, opt_name, "portweaver_project")) {
                 if (opt.isString()) {
                     const name_val = uci.cStr(opt.getString());
-                    if (std.mem.startsWith(u8, name_val, "PORTWEAVER_")) {
+                    if (affected == null or affected.?.contains(name_val)) {
                         const sec_name = uci.cStr(sec.name());
-                        try sections_to_delete.append(try allocator.dupe(u8, sec_name));
+                        const copy = try allocator.dupe(u8, sec_name);
+                        errdefer allocator.free(copy);
+                        try sections_to_delete.append(copy);
                         break;
                     }
                 }
@@ -293,47 +288,60 @@ pub fn clearFirewallRules(ctx: uci.UciContext, allocator: std.mem.Allocator) !vo
         try ctx.delete(&ptr);
     }
 
-    const overwrite = false;
-    try fw_pkg.commit(overwrite);
+    return sections_to_delete.items.len != 0;
 }
 
-/// Removes only rules owned by the named PortWeaver project sections.
-/// Project names are borrowed for the duration of this call.
-pub fn clearFirewallRulesForProjects(
-    ctx: uci.UciContext,
-    allocator: std.mem.Allocator,
-    project_names: *const std.StringHashMap(void),
-) !void {
-    if (project_names.count() == 0) return;
-
-    var fw_pkg = try ctx.load("firewall");
-    defer fw_pkg.unload() catch {};
-    var sections_to_delete = std.array_list.Managed([]const u8).init(allocator);
-    defer {
-        for (sections_to_delete.items) |name| allocator.free(name);
-        sections_to_delete.deinit();
-    }
-
-    var sec_it = uci.sections(fw_pkg);
-    while (sec_it.next()) |sec| {
-        var opt_it = sec.options();
-        while (opt_it.next()) |opt| {
-            if (!std.mem.eql(u8, uci.cStr(opt.name()), "portweaver_project") or !opt.isString()) continue;
-            if (project_names.contains(uci.cStr(opt.getString()))) {
-                try sections_to_delete.append(try allocator.dupe(u8, uci.cStr(sec.name())));
-            }
-            break;
+/// Collect fw4 display names from explicitly owned sections, never by prefix alone.
+/// All returned strings and temporary storage belong to the caller's scratch arena.
+pub fn ownedNames(arena: std.mem.Allocator) ![]const []const u8 {
+    var ctx = try uci.UciContext.alloc();
+    defer ctx.free();
+    const pkg = try ctx.load("firewall");
+    var names: std.ArrayList([]const u8) = .empty;
+    var foreign = std.StringHashMap(void).init(arena);
+    var sections = uci.sections(pkg);
+    while (sections.next()) |section| {
+        var owned = false;
+        var name: ?[]const u8 = null;
+        var opts = section.options();
+        while (opts.next()) |opt| {
+            if (!opt.isString()) continue;
+            const key = uci.cStr(opt.name());
+            if (std.mem.eql(u8, key, "portweaver_project")) owned = true;
+            if (std.mem.eql(u8, key, "name")) name = uci.cStr(opt.getString());
         }
+        if (name) |display| {
+            const comment = try std.mem.concat(arena, u8, &.{ "!fw4: ", display });
+            if (owned) try names.append(arena, comment) else {
+                try foreign.put(comment, {});
+                try foreign.put(try std.mem.concat(arena, u8, &.{ comment, " (reflection)" }), {});
+            }
+        } else if (owned) return error.MissingOwnedRuleName;
     }
+    // nft only retains the fw4 display comment, not the UCI section ID.
+    // Never guess ownership when an administrator reused a display name.
+    for (names.items) |comment| if (foreign.contains(comment) or foreign.contains(try std.mem.concat(arena, u8, &.{ comment, " (reflection)" }))) return error.AmbiguousFirewallRuleName;
+    return names.items;
+}
 
-    for (sections_to_delete.items) |sec_name| {
-        var ptr = uci.UciPtr.init();
-        const ptr_str = try std.fmt.allocPrintSentinel(allocator, "firewall.{s}", .{sec_name}, 0);
-        defer allocator.free(ptr_str);
-        try ctx.parsePtr(&ptr, @constCast(@as([*c]u8, @ptrCast(ptr_str.ptr))));
-        try ctx.delete(&ptr);
+/// Stage the complete edit in a private context and commit once, after all projects succeed.
+pub fn replace(
+    allocator: std.mem.Allocator,
+    projects: []const types.Project,
+    affected: ?*const std.StringHashMap(void),
+) !void {
+    var ctx = try uci.UciContext.alloc();
+    defer ctx.free();
+    var fw_pkg = try ctx.load("firewall");
+    const edit = Edit{ .context = ctx, .package = fw_pkg };
+    var changed = try clearFirewallRules(edit, allocator, affected);
+    for (projects) |project| {
+        if (!project.enabled or !(project.open_firewall_port or project.add_firewall_forward)) continue;
+        if (affected != null and !affected.?.contains(project.section_name)) continue;
+        try applyFirewallRulesForProject(edit, allocator, project);
+        changed = true;
     }
-    try fw_pkg.commit(false);
+    if (changed) try fw_pkg.commit(false);
 }
 
 /// 根据配置项应用防火墙规则
@@ -344,8 +352,8 @@ pub fn clearFirewallRulesForProjects(
 /// 3. enable_app_forward=true + add_firewall_forward=false: 只需要 ACCEPT 规则
 /// 4. enable_app_forward=false + add_firewall_forward=true: 需要 ACCEPT + DNAT 规则
 /// 5. enable_app_stats=true: 应用层统计（仅在 app_forward 模式下有效）
-pub fn applyFirewallRulesForProject(
-    ctx: uci.UciContext,
+fn applyFirewallRulesForProject(
+    ctx: Edit,
     allocator: std.mem.Allocator,
     project: types.Project,
 ) !void {
@@ -511,6 +519,9 @@ pub fn reloadFirewall(allocator: std.mem.Allocator) !void {
         // 父进程
         var status: i32 = 0;
         _ = allocator;
-        _ = waitpid(pid, &status, 0);
+        while (waitpid(pid, &status, 0) != pid) {
+            if (std.posix.errno(@as(isize, -1)) != .INTR) return error.FirewallWaitFailed;
+        }
+        if (status != 0) return error.FirewallReloadFailed;
     }
 }
