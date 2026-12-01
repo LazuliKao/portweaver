@@ -106,21 +106,10 @@ void forwarder_runtime_close_wake(forwarder_runtime_t *runtime)
     }
 }
 
-static void walk_cb_close_owned(uv_handle_t *handle, void *arg)
-{
-    (void)arg;
-    if (handle != NULL && !uv_is_closing(handle))
-    {
-        uv_close(handle, NULL);
-    }
-}
-
 void forwarder_runtime_close_owned_handles(forwarder_runtime_t *runtime)
 {
-    if (runtime != NULL && runtime->loop_initialized)
-    {
-        uv_walk(&runtime->loop, walk_cb_close_owned, NULL);
-    }
+    /* Listener/session handles have their own close callbacks and owners. */
+    forwarder_runtime_close_wake(runtime);
 }
 
 int forwarder_runtime_close(forwarder_runtime_t *runtime)
@@ -131,12 +120,6 @@ int forwarder_runtime_close(forwarder_runtime_t *runtime)
     }
 
     int lr = uv_loop_close(&runtime->loop);
-    while (lr == UV_EBUSY)
-    {
-        uv_walk(&runtime->loop, walk_cb_close_owned, NULL);
-        uv_run(&runtime->loop, UV_RUN_NOWAIT);
-        lr = uv_loop_close(&runtime->loop);
-    }
 
     if (lr == 0)
     {

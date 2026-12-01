@@ -5,6 +5,7 @@ const project_status = @import("../project_status.zig");
 const compat = @import("../../compat.zig");
 
 const c = forwarder_runtime.c;
+threadlocal var current_runtime: ?*LoopRuntime = null;
 
 // Keep 64-bit IDs on 32-bit targets without requiring 64-bit atomic instructions.
 // This lock protects only ID allocation, not runtime startup or callbacks.
@@ -44,7 +45,7 @@ pub const LoopRuntime = struct {
     shutdown_head: ?*QueuedJob = null,
     shutdown_tail: ?*QueuedJob = null,
     active_jobs: usize = 0,
-    active_wakes: usize = 0,
+    waiting_callers: usize = 0,
     started: bool = false,
     stopping: bool = false,
     stop_requested: bool = false,
@@ -112,6 +113,7 @@ pub const LoopRuntime = struct {
     }
 
     pub fn marshal(self: *LoopRuntime, job: LoopJob) !void {
+        if (current_runtime == self) return error.ReentrantMarshal;
         // Synchronous callers own the node until their own callback completes.
         var queued = QueuedJob{ .job = job };
         const node = &queued;
@@ -127,8 +129,14 @@ pub const LoopRuntime = struct {
             return LoopError.RuntimeStopped;
         };
 
+        // The backend only posts the wake; its callback takes this same lock.
+        // Never race send against close, or publish a job after a failed send.
+        if (c.forwarder_runtime_wake(runtime_ctx) != 0) {
+            self.lock.unlock(compat.io());
+            return LoopError.MarshalFailed;
+        }
         self.active_jobs += 1;
-        self.active_wakes += 1;
+        self.waiting_callers += 1;
         if (self.tail) |tail| {
             tail.next = node;
         } else {
@@ -136,13 +144,11 @@ pub const LoopRuntime = struct {
         }
         self.tail = node;
         self.condition.broadcast(compat.io());
-        self.lock.unlock(compat.io());
-        _ = c.forwarder_runtime_wake(runtime_ctx);
-
-        self.lock.lockUncancelable(compat.io());
         defer self.lock.unlock(compat.io());
-        self.active_wakes -= 1;
-        self.condition.broadcast(compat.io());
+        defer {
+            self.waiting_callers -= 1;
+            self.condition.broadcast(compat.io());
+        }
         while (!node.done) {
             self.condition.waitUncancelable(compat.io(), &self.lock);
         }
@@ -154,7 +160,7 @@ pub const LoopRuntime = struct {
         node.* = .{ .job = job };
 
         self.lock.lockUncancelable(compat.io());
-        if (!self.started) {
+        if (!self.started or self.stopping) {
             self.lock.unlock(compat.io());
             self.allocator.destroy(node);
             return LoopError.RuntimeStopped;
@@ -182,14 +188,8 @@ pub const LoopRuntime = struct {
         };
         self.stopping = true;
         self.stop_requested = true;
-        self.active_wakes += 1;
-        self.condition.broadcast(compat.io());
-        self.lock.unlock(compat.io());
-
-        _ = c.forwarder_runtime_wake(runtime_ctx);
-
-        self.lock.lockUncancelable(compat.io());
-        self.active_wakes -= 1;
+        if (c.forwarder_runtime_wake(runtime_ctx) != 0)
+            std.log.err("Failed to wake stopping runtime {d}", .{self.runtime_id});
         self.condition.broadcast(compat.io());
         self.lock.unlock(compat.io());
     }
@@ -207,26 +207,27 @@ pub const LoopRuntime = struct {
     }
 
     fn loopThreadMain(self: *LoopRuntime) void {
-        self.ctx = c.forwarder_runtime_alloc();
-        if (self.ctx == null) {
-            self.publishInit(-1);
+        current_runtime = self;
+        defer current_runtime = null;
+        const ctx = c.forwarder_runtime_alloc() orelse {
+            self.publishInit(null, -1);
             return;
-        }
+        };
 
         const fwd_allocator = forwarder_runtime.buildAllocator(&self.allocator);
-        const rc = c.forwarder_runtime_init(self.ctx, zigAsyncCallback, self, fwd_allocator);
-        self.publishInit(rc);
+        const rc = c.forwarder_runtime_init(ctx, zigAsyncCallback, self, fwd_allocator);
         if (rc != 0) {
-            c.forwarder_runtime_free(self.ctx);
-            self.ctx = null;
+            c.forwarder_runtime_free(ctx);
+            self.publishInit(null, rc);
             return;
         }
+        self.publishInit(ctx, rc);
 
         _ = c.forwarder_runtime_run(self.ctx);
 
         self.runFallbackExecutorIfNeeded();
 
-        self.waitForActiveWakes();
+        self.waitForCallers();
 
         // Close async handle if not already closing, then drain its close callback.
         if (c.forwarder_runtime_is_wake_closing(self.ctx) == 0) {
@@ -234,7 +235,7 @@ pub const LoopRuntime = struct {
             _ = c.forwarder_runtime_run(self.ctx);
         }
 
-        // Walk and close any remaining handles left behind by forwarders.
+        // Drain only backend-owned state; listeners retain their close callbacks.
         c.forwarder_runtime_close_owned_handles(self.ctx);
         _ = c.forwarder_runtime_run(self.ctx);
 
@@ -243,17 +244,19 @@ pub const LoopRuntime = struct {
             project.destroySharedForwarderCResourcesForRuntime(self.ctx.?);
         }
 
-        _ = c.forwarder_runtime_close(self.ctx);
+        _ = c.forwarder_runtime_run(self.ctx);
+        if (c.forwarder_runtime_close(self.ctx) != 0)
+            @panic("forwarder runtime still owns live handles after shutdown");
         c.forwarder_runtime_free(self.ctx);
-        self.ctx = null;
-
         self.lock.lockUncancelable(compat.io());
+        self.ctx = null;
         self.started = false;
         self.lock.unlock(compat.io());
     }
 
-    fn publishInit(self: *LoopRuntime, status: c_int) void {
+    fn publishInit(self: *LoopRuntime, ctx: ?*c.forwarder_runtime_t, status: c_int) void {
         self.lock.lockUncancelable(compat.io());
+        self.ctx = ctx;
         self.init_status = status;
         self.init_done = true;
         self.condition.broadcast(compat.io());
@@ -268,6 +271,9 @@ pub const LoopRuntime = struct {
         const should_stop = self_ptr.stop_requested and self_ptr.head == null and self_ptr.active_jobs == 0;
         self_ptr.lock.unlock(compat.io());
         if (should_stop) {
+            // Shutdown jobs may be responsible for closing active listeners.
+            // Waiting for run() to return first would deadlock with those jobs.
+            self_ptr.drainShutdownJobs();
             if (self_ptr.ctx) |ctx| {
                 if (c.forwarder_runtime_is_wake_closing(ctx) == 0) {
                     c.forwarder_runtime_close_wake(ctx);
@@ -336,10 +342,10 @@ pub const LoopRuntime = struct {
         }
     }
 
-    fn waitForActiveWakes(self: *LoopRuntime) void {
+    fn waitForCallers(self: *LoopRuntime) void {
         self.lock.lockUncancelable(compat.io());
         defer self.lock.unlock(compat.io());
-        while (self.active_wakes > 0) {
+        while (self.waiting_callers > 0) {
             self.condition.waitUncancelable(compat.io(), &self.lock);
         }
     }
@@ -460,13 +466,14 @@ pub const LoopManager = struct {
 
     pub fn release(self: *LoopManager, lease: RuntimeLease) void {
         self.lock.lockUncancelable(compat.io());
-        defer self.lock.unlock(compat.io());
-
-        switch (lease.mode) {
+        const retired = switch (lease.mode) {
             .global => self.releaseGlobalLease(lease),
-            .per_project => self.releaseFromList(&self.project_runtimes, lease.runtime),
-            .per_listener => self.releaseFromList(&self.listener_runtimes, lease.runtime),
-        }
+            .per_project => releaseFromList(&self.project_runtimes, lease.runtime),
+            .per_listener => releaseFromList(&self.listener_runtimes, lease.runtime),
+        };
+        self.lock.unlock(compat.io());
+        // A draining callback may need this manager. Never join under its lock.
+        if (retired) |runtime| destroyRuntime(self.allocator, runtime);
     }
 
     pub fn releaseProjectRuntime(self: *LoopManager, project: *project_status.ProjectHandle) !void {
@@ -556,18 +563,18 @@ pub const LoopManager = struct {
         return descriptors.toOwnedSlice(allocator);
     }
 
-    fn releaseFromList(self: *LoopManager, list: *std.array_list.Managed(RuntimeRef), runtime: *LoopRuntime) void {
+    fn releaseFromList(list: *std.array_list.Managed(RuntimeRef), runtime: *LoopRuntime) ?*LoopRuntime {
         for (list.items, 0..) |*entry, index| {
             if (entry.runtime == runtime) {
                 if (entry.refs > 1) {
                     entry.refs -= 1;
                 } else {
-                    const removed = list.swapRemove(index);
-                    destroyRuntime(self.allocator, removed.runtime);
+                    return list.swapRemove(index).runtime;
                 }
-                return;
+                return null;
             }
         }
+        return null;
     }
 
     fn addGlobalProjectRef(self: *LoopManager, project: *project_status.ProjectHandle) !void {
@@ -580,18 +587,20 @@ pub const LoopManager = struct {
         try self.global_project_refs.append(.{ .project = project, .refs = 1 });
     }
 
-    fn releaseGlobalLease(self: *LoopManager, lease: RuntimeLease) void {
+    fn releaseGlobalLease(self: *LoopManager, lease: RuntimeLease) ?*LoopRuntime {
         if (lease.project) |project| {
             _ = self.removeOneGlobalProjectRef(project);
         }
         if (self.global) |*entry| {
             if (entry.refs > 1) {
                 entry.refs -= 1;
-                return;
+                return null;
             }
-            destroyRuntime(self.allocator, entry.runtime);
+            const retired = entry.runtime;
             self.global = null;
+            return retired;
         }
+        return null;
     }
 
     fn removeOneGlobalProjectRef(self: *LoopManager, project: *project_status.ProjectHandle) bool {
@@ -617,15 +626,6 @@ pub const LoopManager = struct {
             }
         }
         return 0;
-    }
-
-    fn decrementOrDestroyGlobal(self: *LoopManager, entry: *RuntimeRef) void {
-        if (entry.refs > 1) {
-            entry.refs -= 1;
-            return;
-        }
-        destroyRuntime(self.allocator, entry.runtime);
-        self.global = null;
     }
 };
 
@@ -661,6 +661,22 @@ test "loop runtime marshal executes on runtime thread" {
     var ctx = Context{};
     try runtime.marshal(.{ .callback = Context.run, .context = &ctx });
     try std.testing.expect(ctx.ran);
+}
+
+test "loop runtime rejects synchronous self-marshal without blocking its caller" {
+    var runtime = LoopRuntime.init(std.testing.allocator);
+    try runtime.start();
+    defer runtime.deinit();
+    const Job = struct {
+        fn run(ptr: *anyopaque) !void {
+            const loop: *LoopRuntime = @ptrCast(@alignCast(ptr));
+            try std.testing.expectError(error.ReentrantMarshal, loop.marshal(.{ .callback = unexpected, .context = ptr }));
+        }
+        fn unexpected(_: *anyopaque) !void {
+            return error.UnexpectedCallback;
+        }
+    };
+    try runtime.marshal(.{ .callback = Job.run, .context = &runtime });
 }
 
 test "loop manager registration OOM rolls back runtime ownership" {
@@ -701,6 +717,13 @@ test "loop manager reference accounting" {
     try std.testing.expectEqual(@as(usize, 1), manager.debugRuntimeCount(.per_project));
     manager.release(first);
     try std.testing.expectEqual(@as(usize, 1), manager.debugRuntimeCount(.per_project));
+    const ObserveRetirement = struct {
+        fn run(ptr: *anyopaque) !void {
+            const mgr: *LoopManager = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(usize, 0), mgr.debugRuntimeCount(.per_project));
+        }
+    };
+    try second.runtime.addShutdownJob(.{ .callback = ObserveRetirement.run, .context = &manager });
     manager.release(second);
     try std.testing.expectEqual(@as(usize, 0), manager.debugRuntimeCount(.per_project));
 }

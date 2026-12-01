@@ -16,7 +16,9 @@ pub inline fn runtimeFromToken(token: RuntimeThreadToken) *c.forwarder_runtime_t
 }
 
 const AllocationHeader = extern struct {
-    len: usize,
+    // Pad the prefix as well as the allocation. On 32-bit ARM a usize
+    // prefix alone misaligns the C structs' 64-bit fields and atomics.
+    len: usize align(16),
 };
 
 /// Backend-specific diagnostic helper kept isolated in the runtime adapter.
@@ -36,7 +38,7 @@ export fn forwarder_c_malloc(ctx: ?*anyopaque, size: usize) callconv(.c) ?*anyop
     const total_size = std.math.add(usize, header_size, size) catch {
         return null;
     };
-    const buf = allocator_ptr.alignedAlloc(u8, std.mem.Alignment.@"8", total_size) catch {
+    const buf = allocator_ptr.alignedAlloc(u8, .fromByteUnits(@alignOf(AllocationHeader)), total_size) catch {
         return null;
     };
 
@@ -64,4 +66,11 @@ pub fn buildAllocator(allocator: *std.mem.Allocator) c.forwarder_allocator_t {
         .malloc_cb = forwarder_c_malloc,
         .free_cb = forwarder_c_free,
     };
+}
+
+test "forwarder C allocator keeps payload and free alignment consistent" {
+    var allocator = std.testing.allocator;
+    const ptr = forwarder_c_malloc(&allocator, 37) orelse return error.OutOfMemory;
+    defer forwarder_c_free(&allocator, ptr);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(ptr) % 16);
 }
