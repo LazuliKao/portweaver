@@ -12,8 +12,8 @@ const RuntimeController = @import("runtime_controller.zig").RuntimeController;
 const libddns = if (build_options.ddns_mode) @import("impl/ddns/libddns.zig") else struct {};
 const wol = if (build_options.wol_mode) @import("impl/wol.zig") else struct {};
 
-fn handleSighup(_: std.posix.SIG) callconv(.c) void {
-    process_lock.requestReload();
+fn handleSignal(signal: std.posix.SIG) callconv(.c) void {
+    if (signal == .HUP) process_lock.requestReload() else process_lock.requestShutdown();
 }
 var global_log_level: std.log.Level = .info;
 
@@ -96,14 +96,16 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (build_options.wol_mode) wol.deinitGlobal();
 
-    // 注册 SIGHUP 信号处理器（非 Windows）
+    try process_lock.initEventNotifications();
     if (@import("builtin").os.tag != .windows) {
         const act = std.posix.Sigaction{
-            .handler = .{ .handler = handleSighup },
+            .handler = .{ .handler = handleSignal },
             .mask = std.mem.zeroes(std.posix.sigset_t),
-            .flags = 0,
+            .flags = std.posix.SA.RESTART | std.posix.SA.ONSTACK,
         };
         std.posix.sigaction(std.posix.SIG.HUP, &act, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+        std.posix.sigaction(std.posix.SIG.INT, &act, null);
     }
 
     // Determine config source for initial load and future reloads

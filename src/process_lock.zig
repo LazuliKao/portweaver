@@ -116,12 +116,12 @@ pub const WaitResult = enum {
 };
 
 /// Blocks until the process should shut down or reload configuration.
-/// On Windows, waits on the takeover event (kernel-level, no polling).
-/// On non-Windows, waits on a condition variable (signal-ready).
+/// On Windows, polls the takeover event and pending flags. POSIX uses a self-pipe.
 pub fn waitForEvent() WaitResult {
     if (builtin.os.tag == .windows) {
         const takeover_event = windows_takeover_event orelse {
             while (true) {
+                if (shutdown_requested.load(.acquire)) return .shutdown;
                 if (reload_requested.swap(false, .acq_rel)) return .reload;
                 compat.sleepNanos(std.time.ns_per_s);
             }
@@ -129,6 +129,7 @@ pub fn waitForEvent() WaitResult {
         // WaitForSingleObject has no built-in way to also check reload_requested,
         // so we use a short timeout and poll.
         while (true) {
+            if (shutdown_requested.load(.acquire)) return .shutdown;
             if (reload_requested.swap(false, .acq_rel)) return .reload;
             const wait_result = WaitForSingleObject(takeover_event, 500); // 500ms timeout
             switch (wait_result) {
@@ -145,13 +146,14 @@ pub fn waitForEvent() WaitResult {
             }
         }
     } else {
-        shutdown_mutex.lockUncancelable(compat.io());
-        defer shutdown_mutex.unlock(compat.io());
         while (true) {
-            if (shutdown_requested) return .shutdown;
+            if (shutdown_requested.load(.acquire)) return .shutdown;
             if (reload_requested.swap(false, .acq_rel)) return .reload;
             if (firewall_requested.swap(false, .acq_rel)) return .firewall;
-            shutdown_cond.waitUncancelable(compat.io(), &shutdown_mutex);
+            if (pw_wake_wait() < 0) {
+                std.log.err("Could not wait on process notification pipe", .{});
+                return .shutdown;
+            }
         }
     }
 }
@@ -164,33 +166,31 @@ pub fn waitForShutdown() void {
 
 /// Signals the process to shut down. Safe to call from any thread.
 pub fn requestShutdown() void {
-    shutdown_requested = true;
-    shutdown_mutex.lockUncancelable(compat.io());
-    shutdown_cond.broadcast(compat.io());
-    shutdown_mutex.unlock(compat.io());
+    shutdown_requested.store(true, .release);
+    if (builtin.os.tag != .windows) pw_wake_notify();
 }
 
 /// Signals the process to reload configuration. Safe to call from a signal handler.
 pub fn requestReload() void {
     reload_requested.store(true, .release);
-    if (builtin.os.tag != .windows) {
-        shutdown_mutex.lockUncancelable(compat.io());
-        shutdown_cond.broadcast(compat.io());
-        shutdown_mutex.unlock(compat.io());
-    }
+    if (builtin.os.tag != .windows) pw_wake_notify();
 }
 
-var shutdown_mutex: std.Io.Mutex = .init;
+extern "c" fn pw_wake_notify() void;
+extern "c" fn pw_wake_wait() c_int;
+extern "c" fn pw_wake_init() c_int;
+
+pub fn initEventNotifications() !void {
+    if (builtin.os.tag != .windows and pw_wake_init() < 0) return error.WakePipeInitFailed;
+}
+
 var firewall_requested = std.atomic.Value(bool).init(false);
 
 pub fn requestFirewallRefresh() void {
-    shutdown_mutex.lockUncancelable(compat.io());
-    defer shutdown_mutex.unlock(compat.io());
     firewall_requested.store(true, .release);
-    shutdown_cond.broadcast(compat.io());
+    if (builtin.os.tag != .windows) pw_wake_notify();
 }
-var shutdown_cond: std.Io.Condition = .init;
-var shutdown_requested: bool = false;
+var shutdown_requested = std.atomic.Value(bool).init(false);
 var reload_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 /// Releases the active platform lock and removes the PID file on clean exit.

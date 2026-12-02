@@ -58,6 +58,7 @@ const STATUS_DEGRADED: [:0]const u8 = "degraded";
 const RuntimeState = struct {
     allocator: std.mem.Allocator,
     controller: *RuntimeController,
+    stopping: std.atomic.Value(bool) = .init(false),
 
     pub fn init(allocator: std.mem.Allocator, controller: *RuntimeController) !*RuntimeState {
         const state = try allocator.create(RuntimeState);
@@ -89,7 +90,6 @@ pub const RequestContext = struct {
 };
 
 pub var g_state: ?*RuntimeState = null;
-var g_ctx: ?*c.ubus_context = null;
 var g_thread: ?std.Thread = null;
 var g_lifecycle_mutex: std.Io.Mutex = .init;
 
@@ -268,41 +268,19 @@ pub fn start(allocator: std.mem.Allocator, controller: *RuntimeController) !void
 }
 
 pub fn stop() void {
-    ubox.uloopCancel() catch |err| {
-        std.log.warn("ubus: failed to cancel uloop: {any}", .{err});
-    };
-
-    g_lifecycle_mutex.lockUncancelable(compat.io());
-    const ctx_to_shutdown = g_ctx;
-    const thread_to_join = g_thread;
-    g_thread = null;
-
-    // Keep the lifecycle lock while shutting down the context so the UBUS
-    // thread cannot clear/free g_ctx between taking the snapshot and using it.
-    if (ctx_to_shutdown) |ctx| {
-        ubus.ubus_shutdown(ctx) catch |err| {
-            std.log.warn("ubus: shutdown failed: {any}", .{err});
-        };
-    }
-    g_lifecycle_mutex.unlock(compat.io());
-
-    if (thread_to_join) |thread| {
-        thread.join();
-    }
-
     g_lifecycle_mutex.lockUncancelable(compat.io());
     defer g_lifecycle_mutex.unlock(compat.io());
-
-    if (g_state) |state| {
-        g_state = null;
-        state.deinit();
-    }
-
-    g_ctx = null;
+    const state = g_state orelse return;
+    // Only the worker touches libubus/uloop. Its bounded poll also observes
+    // a stop issued before the socket was connected or the loop was entered.
+    state.stopping.store(true, .release);
+    if (g_thread) |thread| thread.join();
+    g_thread = null;
+    g_state = null;
+    state.deinit();
 }
 
 fn ubusThread(state: *RuntimeState) void {
-    _ = state; // Store state reference for later use when forwarding metrics
     ubox.uloopInit() catch |err| {
         std.log.warn("ubus: failed to init uloop: {any}", .{err});
         return;
@@ -320,20 +298,7 @@ fn ubusThread(state: *RuntimeState) void {
         return;
     }
     const ctx = ctx_opt.?;
-    g_lifecycle_mutex.lockUncancelable(compat.io());
-    g_ctx = ctx;
-    g_lifecycle_mutex.unlock(compat.io());
-    defer {
-        g_lifecycle_mutex.lockUncancelable(compat.io());
-        if (g_ctx == ctx) {
-            g_ctx = null;
-        }
-        g_lifecycle_mutex.unlock(compat.io());
-
-        ubus.ubus_free(ctx) catch |err| {
-            std.log.warn("ubus: free context failed: {any}", .{err});
-        };
-    }
+    defer ubus.ubus_free(ctx) catch |err| std.log.warn("ubus: free context failed: {any}", .{err});
 
     const commonMethods = [_]c.ubus_method{
         .{
@@ -595,9 +560,11 @@ fn ubusThread(state: *RuntimeState) void {
 
     std.log.info("ubus: server started successfully.", .{});
 
-    ubox.resetCancelled();
-    while (!ubox.isCancelled()) {
-        ubox.uloopRun(200) catch break;
+    while (!state.stopping.load(.acquire)) {
+        ubox.uloopRun(200) catch |err| {
+            std.log.warn("ubus: event loop failed: {any}", .{err});
+            break;
+        };
     }
 }
 

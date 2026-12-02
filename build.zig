@@ -1141,6 +1141,9 @@ fn addForwarderBackend(
     test_hooks: bool,
 ) void {
     root_module.addIncludePath(b.path("src/impl/app_forward/forwarder"));
+    if (target.result.os.tag != .windows) {
+        root_module.addCSourceFile(.{ .file = b.path("src/process_wake.c") });
+    }
     root_module.addCSourceFile(.{
         .file = b.path("src/impl/app_forward/forwarder/udp_budget.c"),
         .flags = if (test_hooks) &.{"-DPORTWEAVER_TEST"} else &.{},
