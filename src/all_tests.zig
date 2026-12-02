@@ -9,6 +9,7 @@ test {
     _ = @import("./impl/frp_status.zig");
     _ = @import("./config/mod.zig");
     _ = @import("./config/helper.zig");
+    if (build_options.uci_mode) _ = @import("./config/uci_loader.zig");
     _ = @import("./config/json_loader.zig");
     _ = @import("./config/provider.zig");
     _ = @import("./config/types.zig");

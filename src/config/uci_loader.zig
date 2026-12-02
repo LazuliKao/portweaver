@@ -7,19 +7,19 @@ const build_options = @import("build_options");
 fn appendZoneString(list: *std.array_list.Managed([]const u8), allocator: std.mem.Allocator, s: []const u8) !void {
     const trimmed = std.mem.trim(u8, s, " \t\r\n");
     if (trimmed.len == 0) return;
-    try list.append(try allocator.dupe(u8, trimmed));
+    try list.ensureUnusedCapacity(1);
+    list.appendAssumeCapacity(try allocator.dupe(u8, trimmed));
 }
 
 fn parseProjectFromSection(allocator: std.mem.Allocator, sec: uci.UciSection) !types.Project {
     var project = types.Project{
         .listen_port = 0,
-        .target_address = undefined,
+        .target_address = "",
         .target_port = 0,
     };
 
-    var have_listen_port = false;
+    errdefer project.deinit(allocator);
     var have_target_address = false;
-    var have_target_port = false;
 
     var src_zones_list = std.array_list.Managed([]const u8).init(allocator);
     defer src_zones_list.deinit();
@@ -133,7 +133,6 @@ fn parseProjectFromSection(allocator: std.mem.Allocator, sec: uci.UciSection) !t
             project.protocol = try types.parseProtocol(opt_val);
         } else if (std.mem.eql(u8, opt_name, "listen_port")) {
             project.listen_port = try types.parsePort(opt_val);
-            have_listen_port = true;
         } else if (std.mem.eql(u8, opt_name, "reuseaddr")) {
             project.reuseaddr = try types.parseBool(opt_val);
         } else if (std.mem.eql(u8, opt_name, "target_address")) {
@@ -143,7 +142,6 @@ fn parseProjectFromSection(allocator: std.mem.Allocator, sec: uci.UciSection) !t
             have_target_address = true;
         } else if (std.mem.eql(u8, opt_name, "target_port")) {
             project.target_port = try types.parsePort(opt_val);
-            have_target_port = true;
         } else if (std.mem.eql(u8, opt_name, "open_firewall_port")) {
             project.open_firewall_port = try types.parseBool(opt_val);
         } else if (std.mem.eql(u8, opt_name, "add_firewall_forward")) {
@@ -189,13 +187,13 @@ fn parseProjectFromSection(allocator: std.mem.Allocator, sec: uci.UciSection) !t
                 var val_it = opt.values();
                 while (val_it.next()) |val| {
                     const s = uci.cStr(val);
-                    const mapping = try helper.parsePortMapping(allocator, s);
-                    try port_mappings_list.append(mapping);
+                    try port_mappings_list.ensureUnusedCapacity(1);
+                    port_mappings_list.appendAssumeCapacity(try helper.parsePortMapping(allocator, s));
                 }
             } else if (opt.isString()) {
                 const opt_val = uci.cStr(opt.getString());
-                const mapping = try helper.parsePortMapping(allocator, opt_val);
-                try port_mappings_list.append(mapping);
+                try port_mappings_list.ensureUnusedCapacity(1);
+                port_mappings_list.appendAssumeCapacity(try helper.parsePortMapping(allocator, opt_val));
             }
         }
     }
@@ -206,7 +204,6 @@ fn parseProjectFromSection(allocator: std.mem.Allocator, sec: uci.UciSection) !t
 
     // target_address 是必需的
     if (!have_target_address) {
-        if (project.remark.len != 0) allocator.free(project.remark);
         return types.ConfigError.MissingField;
     }
 
@@ -421,9 +418,17 @@ fn ratholeServiceNode(sec: uci.UciSection) []const u8 {
 ///     list port_mapping '8080-8090:80-90/udp'  # 多端口模式
 ///     list port_mapping '443:8443/tcp'         # 多端口模式
 pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name: [*c]const u8) !types.Config {
+    var cfg = try loadCandidate(allocator, ctx, package_name);
+    errdefer cfg.deinit(allocator);
+    try validateCandidate(allocator, &cfg);
+    return cfg;
+}
+
+// On success all allocations transfer to the caller's Config, before validation.
+fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name: [*c]const u8) !types.Config {
     var pkg = try ctx.load(package_name);
     if (pkg.isNull()) return types.ConfigError.MissingField;
-    defer pkg.unload() catch {};
+    defer pkg.unload() catch |err| std.log.warn("Failed to unload UCI package: {any}", .{err});
 
     var log_config = try file_log.defaultLogConfig(allocator);
     errdefer log_config.deinit(allocator);
@@ -454,7 +459,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
                 }
             } else if (std.mem.eql(u8, opt_name, "max_log_size")) {
                 const size_kb = std.fmt.parseUnsigned(usize, std.mem.trim(u8, opt_val, " \t\r\n"), 10) catch 1024;
-                log_config.max_size = size_kb * 1024;
+                log_config.max_size = std.math.mul(usize, size_kb, 1024) catch return types.ConfigError.InvalidValue;
             } else if (std.mem.eql(u8, opt_name, "max_log_files")) {
                 log_config.max_files = std.fmt.parseUnsigned(usize, std.mem.trim(u8, opt_val, " \t\r\n"), 10) catch 3;
             } else if (std.mem.eql(u8, opt_name, "format")) {
@@ -488,10 +493,12 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         if (!std.mem.eql(u8, sec_type, "project")) continue;
 
         var project = parseProjectFromSection(allocator, sec) catch |err| {
+            if (err == error.OutOfMemory) return err;
             std.log.err("Failed to parse project section '{s}': {any}. Skipping this project.", .{ uci.cStr(sec.name()), err });
             continue;
         };
 
+        errdefer project.deinit(allocator);
         // 验证配置有效性
         if (!project.isValid()) {
             std.log.err("Project '{s}' ({s}) is invalid (must configure either single port or port mappings). Disabling this project.", .{ project.remark, uci.cStr(sec.name()) });
@@ -513,7 +520,8 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
     var rathole_client_node_sections = uci.sections(pkg);
     while (rathole_client_node_sections.next()) |sec| {
         if (!std.mem.eql(u8, uci.cStr(sec.sectionType()), "rathole_client_node")) continue;
-        const parsed_node = try parseRatholeClientNode(allocator, sec);
+        var parsed_node = try parseRatholeClientNode(allocator, sec);
+        errdefer parsed_node.node.deinit(allocator);
         const key = try allocator.dupe(u8, parsed_node.name);
         errdefer allocator.free(key);
         if (rathole_client_nodes.contains(key)) return types.ConfigError.InvalidValue;
@@ -532,7 +540,8 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
     var rathole_server_node_sections = uci.sections(pkg);
     while (rathole_server_node_sections.next()) |sec| {
         if (!std.mem.eql(u8, uci.cStr(sec.sectionType()), "rathole_server_node")) continue;
-        const parsed_node = try parseRatholeServerNode(allocator, sec);
+        var parsed_node = try parseRatholeServerNode(allocator, sec);
+        errdefer parsed_node.node.deinit(allocator);
         const key = try allocator.dupe(u8, parsed_node.name);
         errdefer allocator.free(key);
         if (rathole_server_nodes.contains(key)) return types.ConfigError.InvalidValue;
@@ -549,7 +558,8 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
             // External TOML owns services, including retained incomplete UCI rows.
             if (node.source.mode != .builtin) continue;
         }
-        try rathole_client_services_list.append(try parseRatholeClientService(allocator, sec, list.items));
+        try rathole_client_services_list.ensureUnusedCapacity(1);
+        rathole_client_services_list.appendAssumeCapacity(try parseRatholeClientService(allocator, sec, list.items));
     }
 
     var rathole_server_services_list = std.array_list.Managed(types.RatholeServerService).init(allocator);
@@ -562,7 +572,8 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
             // External TOML owns services, including retained incomplete UCI rows.
             if (node.source.mode != .builtin) continue;
         }
-        try rathole_server_services_list.append(try parseRatholeServerService(allocator, sec));
+        try rathole_server_services_list.ensureUnusedCapacity(1);
+        rathole_server_services_list.appendAssumeCapacity(try parseRatholeServerService(allocator, sec));
     }
 
     // Parse WOL targets from UCI config
@@ -586,6 +597,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
             .mac_addresses = &.{},
             .cooldown_ms = 30000,
         };
+        errdefer wol_target.deinit(allocator);
         var target_name: []const u8 = "";
         var mac_addresses_list = std.array_list.Managed([]const u8).init(allocator);
         defer mac_addresses_list.deinit();
@@ -655,7 +667,6 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         errdefer allocator.free(target_name_owned);
 
         if (wol_targets.contains(target_name_owned)) {
-            wol_target.deinit(allocator);
             return types.ConfigError.InvalidValue;
         }
         try wol_targets.put(target_name_owned, wol_target);
@@ -684,6 +695,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         };
         var node_name: []const u8 = "";
         var have_server = false;
+        errdefer frpc_node.deinit(allocator);
         var have_port = false;
 
         // Get node name from section name or 'name' option
@@ -746,6 +758,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         const node_name_owned = try allocator.dupe(u8, node_name);
         errdefer allocator.free(node_name_owned);
 
+        if (frpc_nodes.contains(node_name_owned)) return types.ConfigError.InvalidValue;
         try frpc_nodes.put(node_name_owned, frpc_node);
     }
 
@@ -782,20 +795,22 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
                 var val_it = opt.values();
                 while (val_it.next()) |val| {
                     const s = uci.cStr(val);
-                    const fwd = helper.parseFrpcForwardString(allocator, s) catch continue;
-                    try frpc_list.append(fwd);
+                    try appendLegacyForward(allocator, &frpc_list, s);
                 }
             } else if (opt.isString()) {
                 const opt_val = uci.cStr(opt.getString());
-                const fwd = helper.parseFrpcForwardString(allocator, opt_val) catch continue;
-                try frpc_list.append(fwd);
+                try appendLegacyForward(allocator, &frpc_list, opt_val);
             }
         }
 
         // Assign FRPC forwards to the project's first port mapping or create a default one
         if (frpc_list.items.len > 0) {
             if (list.items[project_idx.?].port_mappings.len > 0) {
-                list.items[project_idx.?].port_mappings[0].frpc = try frpc_list.toOwnedSlice();
+                const mapping = &list.items[project_idx.?].port_mappings[0];
+                const replacement = try frpc_list.toOwnedSlice();
+                for (mapping.frpc) |*f| f.deinit(allocator);
+                allocator.free(mapping.frpc);
+                mapping.frpc = replacement;
             } else {
                 // Create a default port mapping if none exists (mirror single-port mode)
                 const listen_str = try std.fmt.allocPrint(allocator, "{d}", .{list.items[project_idx.?].listen_port});
@@ -854,6 +869,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
             .dashboard_user = null,
             .dashboard_pwd = null,
         };
+        errdefer frps_node.deinit(allocator);
         var node_name: []const u8 = "";
 
         // Get node name from section name or 'name' option
@@ -876,7 +892,11 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
             } else if (std.mem.eql(u8, opt_name, "auth_token") or std.mem.eql(u8, opt_name, "token")) {
                 // Support both "auth_token" (canonical) and "token" (alias)
                 const trimmed = std.mem.trim(u8, opt_val, " \t\r\n");
-                if (trimmed.len > 0) frps_node.auth_token = try allocator.dupe(u8, trimmed);
+                if (trimmed.len > 0) {
+                    const token = try allocator.dupe(u8, trimmed);
+                    if (frps_node.auth_token) |old| allocator.free(old);
+                    frps_node.auth_token = token;
+                }
             } else if (std.mem.eql(u8, opt_name, "log_level")) {
                 const trimmed = std.mem.trim(u8, opt_val, " \t\r\n");
                 if (trimmed.len > 0) frps_node.log_level = try allocator.dupe(u8, trimmed);
@@ -933,6 +953,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         const node_name_owned = try allocator.dupe(u8, node_name);
         errdefer allocator.free(node_name_owned);
 
+        if (frps_nodes.contains(node_name_owned)) return types.ConfigError.InvalidValue;
         try frps_nodes.put(node_name_owned, frps_node);
     }
 
@@ -953,6 +974,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         };
         var have_name = false;
         var have_provider = false;
+        errdefer ddns_cfg.deinit(allocator);
 
         // Get name from section name or 'name' option
         const sec_name = uci.cStr(sec.name());
@@ -968,8 +990,9 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
             const opt_val = uci.cStr(opt.getString());
 
             if (std.mem.eql(u8, opt_name, "name")) {
-                if (have_name) allocator.free(ddns_cfg.name);
-                ddns_cfg.name = try allocator.dupe(u8, opt_val);
+                const name = try allocator.dupe(u8, opt_val);
+                allocator.free(ddns_cfg.name);
+                ddns_cfg.name = name;
                 have_name = true;
             } else if (std.mem.eql(u8, opt_name, "dns_provider")) {
                 ddns_cfg.dns_provider = try allocator.dupe(u8, opt_val);
@@ -1027,8 +1050,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
 
         // Validate required fields
         if (!have_name or !have_provider) {
-            if (have_name) allocator.free(ddns_cfg.name);
-            if (have_provider) allocator.free(ddns_cfg.dns_provider);
+            ddns_cfg.deinit(allocator);
             continue;
         }
 
@@ -1056,7 +1078,7 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         allocator.free(rathole_server_services);
     }
 
-    var cfg = types.Config{
+    return .{
         .log_config = log_config,
         .app_forward_loop_mode = app_forward_loop_mode,
         .use_nftables = use_nftables,
@@ -1071,25 +1093,91 @@ pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_na
         .wol_targets = wol_targets,
         .ddns_configs = ddns_configs,
     };
-    errdefer cfg.deinit(allocator);
+}
 
-    helper.validateGlobalConfig(&cfg) catch |err| {
+fn validateCandidate(allocator: std.mem.Allocator, cfg: *types.Config) !void {
+    helper.validateGlobalConfig(cfg) catch |err| {
         std.log.err("Global configuration validation error: {any}", .{err});
         return err;
     };
 
     for (cfg.projects, 0..) |*project, idx| {
-        helper.validateProject(allocator, project, &cfg) catch |err| {
+        helper.validateProject(allocator, project, cfg) catch |err| {
             if (err == error.OutOfMemory) return err;
             std.log.err("Project {d} ('{s}') configuration error: {any}. Disabling this project so remaining projects and services can continue.", .{ idx + 1, project.remark, err });
             project.enabled = false;
         };
     }
 
-    helper.validateFeatureAvailability(&cfg, build_options.wol_mode) catch |err| {
+    helper.validateFeatureAvailability(cfg, build_options.wol_mode) catch |err| {
         std.log.err("Feature availability validation error: {any}", .{err});
         return err;
     };
     cfg.resolveWolTargets();
-    return cfg;
+}
+
+fn appendLegacyForward(allocator: std.mem.Allocator, list: *std.array_list.Managed(types.FrpcForward), value: []const u8) !void {
+    var fwd = helper.parseFrpcForwardString(allocator, value) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.log.warn("Ignoring invalid legacy FRPC forward: {any}", .{err});
+        return;
+    };
+    errdefer fwd.deinit(allocator);
+    try list.append(fwd);
+}
+
+fn checkLoadedCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, path: [:0]const u8) !void {
+    var cfg = try loadFromUci(allocator, ctx, path.ptr);
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), cfg.projects.len);
+    try std.testing.expectEqualStrings("legacy", cfg.projects[0].port_mappings[0].frpc[0].node_name);
+    try std.testing.expectEqual(@as(usize, 1), cfg.ddns_configs.len);
+}
+
+test "libuci candidate ownership at every allocation boundary" {
+    if (!build_options.test_libuci) return error.SkipZigTest;
+    const ctx = try uci.UciContext.alloc();
+    defer ctx.free();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "fixture", .data =
+        \\config project 'web'
+        \\ option remark 'example'
+        \\ option target_address '127.0.0.1'
+        \\ list port_mapping '[4200][inline:8000]:80/tcp'
+        \\ list frpc_nodes 'legacy:8100'
+        \\ list src_zone 'wan'
+        \\ list dest_zone 'lan'
+        \\config wol_target 'machine'
+        \\ list mac '02:00:00:00:00:01'
+        \\config frpc_node 'legacy'
+        \\ option server 'localhost'
+        \\ option port '7000'
+        \\config frps_node 'frps'
+        \\ option auth_token 'a'
+        \\ option token 'b'
+        \\config rathole_client_node 'client'
+        \\ option remote_addr 'localhost:42'
+        \\ option default_token 'example'
+        \\config rathole_client_service 'local'
+        \\ option node 'client'
+        \\ option local_address 'localhost'
+        \\ option local_port '80'
+        \\config rathole_server_node 'server'
+        \\ option bind_addr 'localhost:42'
+        \\ option default_token 'example'
+        \\config rathole_server_service 'remote'
+        \\ option node 'server'
+        \\ option bind_address 'localhost'
+        \\ option bind_port '8080'
+        \\config ddns 'default'
+        \\ option name 'renamed'
+        \\ option dns_provider 'example'
+        \\config ddns 'incomplete'
+        \\ option username 'discarded'
+        \\
+    });
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, "fixture", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLoadedCandidate, .{ ctx, path });
 }

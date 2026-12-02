@@ -1305,6 +1305,7 @@ pub fn build(b: *std.Build) void {
 
     const uci = b.option(bool, "uci", "UCI Mode") orelse false;
     options.addOption(bool, "uci_mode", uci);
+    options.addOption(bool, "test_libuci", b.option(bool, "test-libuci", "Run ownership tests with target libuci installed") orelse false);
 
     const ubus = b.option(bool, "ubus", "Ubus Support") orelse false;
     options.addOption(bool, "ubus_mode", ubus);
@@ -1594,6 +1595,9 @@ pub fn build(b: *std.Build) void {
 
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    // Allow filtered integration tests to run against the actual target libraries.
+    if (uci and target.result.os.tag == .linux) mod_tests.linkage = .dynamic;
+    b.step("test-binary", "Install module tests for execution on the target").dependOn(&b.addInstallArtifact(mod_tests, .{ .dest_sub_path = "portweaver-tests" }).step);
 
     // Creates an executable that will run `test` blocks from the executable's
     // root module. Note that test executables only test one module at a time,

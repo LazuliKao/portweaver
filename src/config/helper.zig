@@ -15,8 +15,8 @@ pub fn parsePortMapping(allocator: std.mem.Allocator, s: []const u8) !types.Port
     if (trimmed.len == 0) return types.ConfigError.InvalidValue;
 
     var mapping = types.PortMapping{
-        .listen_port = undefined,
-        .target_port = undefined,
+        .listen_port = "",
+        .target_port = "",
         .protocol = .tcp,
     };
     errdefer mapping.deinit(allocator);
@@ -46,7 +46,8 @@ pub fn parsePortMapping(allocator: std.mem.Allocator, s: []const u8) !types.Port
             if (node_name.len == 0) return types.ConfigError.InvalidValue;
             const port = try types.parsePort(port_str);
 
-            try frpc_list.append(.{
+            try frpc_list.ensureUnusedCapacity(1);
+            frpc_list.appendAssumeCapacity(.{
                 .node_name = try allocator.dupe(u8, node_name),
                 .remote_port = port,
             });
@@ -134,6 +135,17 @@ pub fn parsePortMapping(allocator: std.mem.Allocator, s: []const u8) !types.Port
     }
 
     return mapping;
+}
+
+fn testMappingOwnership(allocator: std.mem.Allocator) !void {
+    var mapping = try parsePortMapping(allocator, "[4200][relay:8000]:80/tcp");
+    defer mapping.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), mapping.frpc.len);
+}
+
+test "port mapping partial ownership on parse and allocation failure" {
+    try std.testing.expectError(types.ConfigError.InvalidValue, parsePortMapping(std.testing.allocator, "[bad"));
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testMappingOwnership, .{});
 }
 
 /// Parse FRPC forward string like "node:port" or just "node" (port defaults to 0).
