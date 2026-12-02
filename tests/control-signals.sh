@@ -32,6 +32,24 @@ config project 'local'
  option enable_app_forward 1
  option open_firewall_port 0
  option add_firewall_forward 0
+config project 'collision'
+ option enabled 0
+ option target_address '127.0.0.1'
+ list port_mapping '44201-44202:44801-44802/tcp'
+ option family ipv4
+ option enable_app_forward 1
+ option open_firewall_port 0
+ option add_firewall_forward 0
+config project 'busy'
+ option enabled 0
+ option listen_port 44201
+ option target_address '127.0.0.1'
+ option target_port 44803
+ option protocol tcp
+ option family ipv4
+ option enable_app_forward 1
+ option open_firewall_port 0
+ option add_firewall_forward 0
 CFG
 cp "$cfg" /tmp/valid
 cat >>"$cfg" <<'CFG'
@@ -63,6 +81,17 @@ cp /tmp/valid "$cfg"
 for n in $(seq 1 100); do kill -HUP "$pid"; touch "$r/tmp/run/fw4.state"; done
 for n in $(seq 1 100); do [ "$(generation)" -gt "$before" ] && break; sleep .05; done
 test "$(generation)" -gt "$before"; probe
+action() {
+    ow ubus call portweaver "$1" "$2" | python3 -c 'import json,sys; v=json.load(sys.stdin); assert v["listener_status"] == sys.argv[1], v' "$3"
+}
+action restart_project '{"id":0}' success
+action set_enabled '{"id":1,"enabled":true}' partial
+action restart_project '{"id":1}' partial
+action set_enabled '{"id":1,"enabled":false}' disabled
+action set_enabled '{"id":2,"enabled":true}' failed
+ow ubus call portweaver get_full_status | python3 -c 'import json,sys; p=json.load(sys.stdin)["projects"][2]; assert p["enabled"] and p["status"] == p["startup_status"] == "failed", p'
+action set_enabled '{"id":2,"enabled":false}' disabled
+probe
 kill -HUP "$pid"; kill -TERM "$pid"; wait "$pid"
 test ! -e "$r/tmp/portweaver.pid"
 echo 'Rejected startup/reload, live TCP forwarding, HUP storm and graceful termination passed.'

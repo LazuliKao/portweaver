@@ -629,6 +629,7 @@ const SetEnabledResponse = struct {
     id: u32,
     enabled: bool,
     status: []const u8,
+    listener_status: []const u8,
     last_changed: u64,
 };
 
@@ -639,6 +640,7 @@ const RestartProjectArgs = struct {
 const RestartProjectResponse = struct {
     id: u32,
     status: []const u8,
+    listener_status: []const u8,
 };
 
 const ReloadConfigResponse = struct {
@@ -1006,6 +1008,7 @@ fn setEnabled(allocator: std.mem.Allocator, request: *RequestContext, args: SetE
         .id = result.id,
         .enabled = result.enabled,
         .status = result.status,
+        .listener_status = result.listener_status,
         .last_changed = result.last_changed,
     };
 }
@@ -1401,11 +1404,12 @@ fn getNftablesRules(allocator: std.mem.Allocator, request: *RequestContext) !Get
 
 fn handleRestartProject(allocator: std.mem.Allocator, request: *RequestContext, args: RestartProjectArgs) !RestartProjectResponse {
     _ = allocator;
-    try request.guard.restartProject(args.id);
+    const result = try request.guard.restartProject(args.id);
 
     return .{
         .id = args.id,
-        .status = STATUS_RUNNING,
+        .status = result.status,
+        .listener_status = result.listener_status,
     };
 }
 

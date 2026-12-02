@@ -236,12 +236,11 @@ pub const ProjectHandle = struct {
         self.lock.lockUncancelable(compat.io());
         defer self.lock.unlock(compat.io());
         self.startup_status = if (self.active_ports > 0)
-            if (self.startup_failures.items.len > 0) .partial else .success
-        else if (self.startup_failures.items.len > 0)
+            if (self.error_code != 0) .partial else .success
+        else if (self.error_code != 0)
             .failed
         else
             .disabled;
-        if (self.startup_failures.items.len == 0) self.error_code = 0;
     }
     /// Returns an allocator-owned snapshot so UBUS can serialize failures safely.
     pub fn getStartupFailures(self: *ProjectHandle, allocator: std.mem.Allocator) ![]ForwarderFailure {
@@ -494,9 +493,8 @@ pub const ProjectHandle = struct {
         self.runtime_enabled_lock.lockUncancelable(compat.io());
         defer self.runtime_enabled_lock.unlock(compat.io());
         const old = self.isRuntimeEnabled();
-        // const old = self.runtime_enabled.swap(enabled, .seq_cst);
         std.log.debug("Project {d} ({s}) runtime enabled set to {} (was {})", .{ self.id, self.cfg.remark, enabled, old });
-        if (old != enabled) {
+        if (old != enabled or (!enabled and self.startup_status != .disabled)) {
             if (enabled) {
                 std.log.info("Project {d} ({s}) runtime enabled", .{ self.id, self.cfg.remark });
                 // Start all forwarders

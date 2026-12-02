@@ -142,8 +142,27 @@ pub const ProjectEnabledResult = struct {
     id: u32,
     enabled: bool,
     status: [:0]const u8,
+    listener_status: [:0]const u8,
     last_changed: u64,
 };
+
+fn commandResult(project: *project_status.ProjectHandle) ProjectEnabledResult {
+    const enabled = project.cfg.enabled;
+    const startup = project.startup_status;
+    const listeners = enabled and project.cfg.enable_app_forward;
+    return .{
+        .id = @intCast(project.id),
+        .enabled = enabled,
+        .listener_status = if (listeners) startup.toString() else if (enabled) "not_applicable" else "disabled",
+        .status = if (!enabled) STATUS_STOPPED else if (!listeners) "enabled" else switch (startup) {
+            .success => STATUS_RUNNING,
+            .partial => STATUS_DEGRADED,
+            .failed => "failed",
+            .disabled => STATUS_STOPPED,
+        },
+        .last_changed = project.last_changed,
+    };
+}
 
 pub const WolSnapshot = struct {
     project_id: i32,
@@ -331,23 +350,14 @@ pub const RuntimeController = struct {
             project.last_changed = currentTs();
             project.setRuntimeEnabled(enabled, &self.controller.app_loop_manager);
 
-            if (old_enabled != enabled) {
-                if (enabled) {
-                    event_log.logEventFmt(.project_started, @intCast(idx), "Project {d} enabled via UBUS", .{idx + 1});
-                } else {
-                    event_log.logEventFmt(.project_stopped, @intCast(idx), "Project {d} disabled via UBUS", .{idx + 1});
-                }
+            const result = commandResult(project);
+            if (old_enabled != enabled or project.startup_status == .failed or project.startup_status == .partial) {
+                event_log.logEventFmt(.info, @intCast(idx), "Project {d} set_enabled={}: listeners {s}", .{ idx + 1, enabled, result.listener_status });
             }
-
-            return .{
-                .id = id,
-                .enabled = enabled,
-                .status = if (enabled) STATUS_RUNNING else STATUS_STOPPED,
-                .last_changed = project.last_changed,
-            };
+            return result;
         }
 
-        pub fn restartProject(self: *Guard, id: u32) !void {
+        pub fn restartProject(self: *Guard, id: u32) !ProjectEnabledResult {
             const idx: usize = @intCast(id);
             if (idx >= self.controller.handles.items.len) return error.InvalidArgument;
 
@@ -355,6 +365,7 @@ pub const RuntimeController = struct {
             if (!project.cfg.enabled) return error.InvalidArgument;
 
             project.teardownForwarders();
+            project.last_changed = currentTs();
             if (project.cfg.enable_app_forward) {
                 app_forward.startForwardingWithLoopManager(project, &self.controller.app_loop_manager) catch |err| {
                     std.log.warn("ubus: failed to restart project {d}: {any}", .{ id, err });
@@ -363,10 +374,13 @@ pub const RuntimeController = struct {
             if (build_options.frpc_mode) {
                 frpc_forward.startForwarding(project, &self.controller.current_config.frpc_nodes) catch |err| {
                     std.log.warn("ubus: failed to restart FRPC for project {d}: {any}", .{ id, err });
+                    event_log.logEventFmt(.frpc_error, @intCast(id), "Project {d}: FRPC setup failed", .{id + 1});
+                    return err;
                 };
             }
-            project.last_changed = currentTs();
-            event_log.logEventFmt(.project_started, @intCast(id), "Project {d} restarted via UBUS", .{id + 1});
+            const result = commandResult(project);
+            event_log.logEventFmt(.info, @intCast(id), "Project {d} restart: listeners {s}", .{ id + 1, result.listener_status });
+            return result;
         }
 
         /// Returns a request-owned root path, so filesystem work may outlive the
@@ -638,7 +652,7 @@ pub const RuntimeController = struct {
                 .id = @intCast(project.id),
                 .section_name = section_name,
                 .enabled = project.cfg.enabled,
-                .status = if (project.cfg.enabled) STATUS_RUNNING else STATUS_STOPPED,
+                .status = if (project.cfg.enable_app_forward) commandResult(project).status else if (project.cfg.enabled) STATUS_RUNNING else STATUS_STOPPED,
                 .startup_status = info.startup_status.toString(),
                 .active_ports = info.active_ports,
                 .bytes_in = info.bytes_in,
