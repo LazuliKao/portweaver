@@ -34,7 +34,7 @@
     .dependencies = .{
         .libuv = .{
             .url = "git+https://github.com/libuv/libuv?ref=v1.53.0#840404ce8ba7cc0204be52389a6cfff9f2c90fb6",
-            .hash = "N-V-__8AAMbsSQDLMewApJUUPUhAYkHQAJ_LWiidOS-bjHJo",
+            .hash = "N-V-__8AAJDFRwBAOnHfjLo8JKU56CoS83XDbuaNIxTM_WXo",
         },
         .asio = .{
             .url = "git+https://github.com/chriskohlhoff/asio?ref=asio-1-39-0#190a8d8daf1cc62909b4e0c72ff491ba264ca98e",

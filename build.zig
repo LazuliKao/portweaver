@@ -93,12 +93,9 @@ fn addLibuv(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     uv.root_module.addCSourceFiles(.{
         .root = libuv_dep.path(""),
         .files = &.{
-            "src/alloc.c",
-            "src/fs-common.c",
             "src/fs-poll.c",
             "src/idna.c",
             "src/inet.c",
-            "src/net-common.c",
             "src/random.c",
             "src/strscpy.c",
             "src/strtok.c",
