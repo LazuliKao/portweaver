@@ -194,9 +194,22 @@ pub fn wrapHandler(comptime func: anytype, comptime ArgsType: type, comptime pol
 
             const server = @import("server.zig");
             const state = server.g_state orelse return c.UBUS_STATUS_UNKNOWN_ERROR;
-            // Handlers using *void need only process-owned operation metadata;
-            // they can accept and query requests while activation holds the controller.
-            const guarded = @typeInfo(@TypeOf(func)).@"fn".param_types[1].? != *void;
+            // The request parameter declares the concurrency contract:
+            //   *RequestContext -> retain the controller guard for the whole call
+            //   *void           -> opt out; the handler must not touch controller state
+            // Reject other types here so a signature change fails loudly instead of
+            // silently selecting the wrong contract from argument position.
+            const FnInfo = @typeInfo(@TypeOf(func)).@"fn";
+            comptime {
+                if (FnInfo.param_types.len < 2)
+                    @compileError("ubus handler must take (allocator, request, [args])");
+            }
+            const guarded = switch (FnInfo.param_types[1] orelse
+                @compileError("ubus handler request parameter must have an explicit type")) {
+                *void => false,
+                *server.RequestContext => true,
+                else => @compileError("ubus handler request parameter must be *RequestContext (guarded) or *void (lock-free)"),
+            };
             var request = if (guarded) server.RequestContext.init(state) else {};
             defer if (guarded) request.deinit();
 

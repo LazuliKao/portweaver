@@ -1008,7 +1008,9 @@ fn getLoopTopology(allocator: std.mem.Allocator, request: *RequestContext) !runt
     return request.guard.loopTopology(allocator);
 }
 
-fn getVersion(allocator: std.mem.Allocator, _: *RequestContext) !version_info.VersionInfo {
+/// Build and library versions need no controller state; run lock-free so a
+/// version query never blocks an in-flight reload.
+fn getVersion(allocator: std.mem.Allocator, _: *void) !version_info.VersionInfo {
     return version_info.collect(allocator);
 }
 
