@@ -110,8 +110,14 @@ fn addLibuv(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     });
     const os_tag = target.result.os.tag;
     if (os_tag == .windows) {
-        // Zig's MinGW import libraries expose the synchronization APIs here.
-        uv.root_module.linkSystemLibrary("api-ms-win-core-synch-l1-2-0", .{});
+        // libuv 1.53 pipeline cancellation uses WaitOnAddress. MinGW exposes
+        // it through the API-set import library, while MSVC uses the umbrella
+        // synchronization.lib (SDK 26100 ships no API-set .lib).
+        if (target.result.abi == .msvc) {
+            uv.root_module.linkSystemLibrary("synchronization", .{});
+        } else {
+            uv.root_module.linkSystemLibrary("api-ms-win-core-synch-l1-2-0", .{});
+        }
         uv.root_module.linkSystemLibrary("ws2_32", .{});
         uv.root_module.linkSystemLibrary("dbghelp", .{});
         uv.root_module.linkSystemLibrary("ole32", .{});
