@@ -73,6 +73,27 @@ for n in $(seq 1 100); do grep -q 'PortWeaver started successfully' "$log" && br
 probe() { curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:44200/valid | cmp /tmp/valid -; }
 generation() { ow ubus call portweaver get_full_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
 probe; before=$(generation)
+submit() { ow ubus call portweaver reload_config | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["success"]; print(x["operation_id"])'; }
+result() { ow ubus call portweaver get_reload_result "{\"operation_id\":\"$1\"}"; }
+await_status() {
+    for n in $(seq 1 100); do
+        result "$1" >/tmp/result
+        state=$(python3 -c 'import json; print(json.load(open("/tmp/result"))["status"])')
+        case "$state" in pending|applying) sleep .05;; *) test "$state" = "$2"; return;; esac
+    done
+    return 1
+}
+printf "\nconfig project 'bad'\n option listen_port 'invalid'\n" >>"$cfg"
+invalid_id=$(submit); await_status "$invalid_id" rejected
+python3 -c 'import json,sys; x=json.load(open("/tmp/result")); assert x["reason"] == "invalid_project" and x["generation"] == int(sys.argv[1]), x' "$before"
+probe; cp /tmp/valid "$cfg"
+ok_id=$(submit); await_status "$ok_id" applied; before=$(generation)
+cp /tmp/valid "$cfg"; ow uci set portweaver.busy.enabled=1; ow uci commit portweaver
+partial_id=$(submit); await_status "$partial_id" degraded
+python3 -c 'import json; x=json.load(open("/tmp/result")); assert x["failed_projects"] >= 1 and x["reason"] == "activation_failed", x'
+cp /tmp/valid "$cfg"; await_status "$(submit)" applied; before=$(generation)
+await_status "$ok_id" applied; await_status "$invalid_id" rejected
+await_status absent unknown
 cp /tmp/invalid "$cfg"; kill -HUP "$pid"
 for n in $(seq 1 100); do grep -q 'failed to load new config' "$log" && break; sleep .05; done
 grep -q 'failed to load new config' "$log"

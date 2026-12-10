@@ -418,14 +418,20 @@ fn ratholeServiceNode(sec: uci.UciSection) []const u8 {
 ///     list port_mapping '8080-8090:80-90/udp'  # 多端口模式
 ///     list port_mapping '443:8443/tcp'         # 多端口模式
 pub fn loadFromUci(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name: [*c]const u8) !types.Config {
-    var cfg = try loadCandidate(allocator, ctx, package_name);
+    return loadWithPolicy(allocator, ctx, package_name, .startup);
+}
+
+const Policy = enum { startup, strict_reload };
+
+pub fn loadWithPolicy(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name: [*c]const u8, policy: Policy) !types.Config {
+    var cfg = try loadCandidate(allocator, ctx, package_name, policy);
     errdefer cfg.deinit(allocator);
-    try validateCandidate(allocator, &cfg);
+    try validateCandidate(allocator, &cfg, policy);
     return cfg;
 }
 
 // On success all allocations transfer to the caller's Config, before validation.
-fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name: [*c]const u8) !types.Config {
+fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name: [*c]const u8, policy: Policy) !types.Config {
     var pkg = try ctx.load(package_name);
     if (pkg.isNull()) return types.ConfigError.MissingField;
     defer pkg.unload() catch |err| std.log.warn("Failed to unload UCI package: {any}", .{err});
@@ -494,6 +500,10 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
 
         var project = parseProjectFromSection(allocator, sec) catch |err| {
             if (err == error.OutOfMemory) return err;
+            if (policy == .strict_reload) {
+                std.log.err("Rejecting project '{s}': {any}", .{ uci.cStr(sec.name()), err });
+                return error.InvalidProject;
+            }
             std.log.err("Failed to parse project section '{s}': {any}. Skipping this project.", .{ uci.cStr(sec.name()), err });
             continue;
         };
@@ -501,6 +511,10 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
         errdefer project.deinit(allocator);
         // 验证配置有效性
         if (!project.isValid()) {
+            if (policy == .strict_reload) {
+                std.log.err("Rejecting project '{s}': missing or invalid ports", .{uci.cStr(sec.name())});
+                return error.InvalidProject;
+            }
             std.log.err("Project '{s}' ({s}) is invalid (must configure either single port or port mappings). Disabling this project.", .{ project.remark, uci.cStr(sec.name()) });
             project.enabled = false;
         }
@@ -1095,7 +1109,7 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
     };
 }
 
-fn validateCandidate(allocator: std.mem.Allocator, cfg: *types.Config) !void {
+fn validateCandidate(allocator: std.mem.Allocator, cfg: *types.Config, policy: Policy) !void {
     helper.validateGlobalConfig(cfg) catch |err| {
         std.log.err("Global configuration validation error: {any}", .{err});
         return err;
@@ -1104,6 +1118,7 @@ fn validateCandidate(allocator: std.mem.Allocator, cfg: *types.Config) !void {
     for (cfg.projects, 0..) |*project, idx| {
         helper.validateProject(allocator, project, cfg) catch |err| {
             if (err == error.OutOfMemory) return err;
+            if (policy == .strict_reload) return error.InvalidProject;
             std.log.err("Project {d} ('{s}') configuration error: {any}. Disabling this project so remaining projects and services can continue.", .{ idx + 1, project.remark, err });
             project.enabled = false;
         };

@@ -50,6 +50,8 @@ const RawJson = serialization.RawJson;
 const wrapHandler = serialization.wrapHandler;
 const process_lock = @import("../process_lock.zig");
 const version_info = @import("../version_info.zig");
+const reload = @import("../reload.zig");
+const reload_result_policy = [_]c.blobmsg_policy{.{ .name = "operation_id", .type = c.BLOBMSG_TYPE_STRING }};
 
 const STATUS_RUNNING: [:0]const u8 = "running";
 const STATUS_STOPPED: [:0]const u8 = "stopped";
@@ -366,6 +368,14 @@ fn ubusThread(state: *RuntimeState) void {
             .n_policy = 0,
         },
         .{
+            .name = "get_reload_result",
+            .handler = wrapHandler(getReloadResult, ReloadResultArgs, &reload_result_policy),
+            .mask = 0,
+            .tags = 0,
+            .policy = &reload_result_policy,
+            .n_policy = reload_result_policy.len,
+        },
+        .{
             .name = method_names.restart_project,
             .handler = wrapHandler(handleRestartProject, RestartProjectArgs, &restart_project_policy),
             .mask = 0,
@@ -644,6 +654,7 @@ const RestartProjectResponse = struct {
 };
 
 const ReloadConfigResponse = struct {
+    operation_id: ?[]const u8 = null,
     success: bool,
     changes: u32,
     message: []const u8,
@@ -1413,15 +1424,24 @@ fn handleRestartProject(allocator: std.mem.Allocator, request: *RequestContext, 
     };
 }
 
-fn handleReloadConfig(allocator: std.mem.Allocator, request: *RequestContext) !ReloadConfigResponse {
-    _ = allocator;
-    _ = request;
-    process_lock.requestReload();
+const ReloadResultArgs = struct { operation_id: []const u8 };
+
+fn getReloadResult(_: std.mem.Allocator, _: *void, args: ReloadResultArgs) !@import("../reload_operations.zig").Result {
+    return reload.lookup(args.operation_id);
+}
+
+fn handleReloadConfig(allocator: std.mem.Allocator, _: *void) !ReloadConfigResponse {
+    const id = try allocator.create(@import("../reload_operations.zig").Id);
+    id.* = reload.schedule() catch |err| switch (err) {
+        error.QueueFull => return .{ .success = false, .changes = 0, .message = "queue_full" },
+        else => return err,
+    };
 
     return .{
         .success = true,
         .changes = 0, // Individual counts are logged by reload.apply()
         .message = "Config reload scheduled",
+        .operation_id = id,
     };
 }
 

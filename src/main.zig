@@ -167,10 +167,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                     break;
                 },
-                .reload => {
-                    std.log.info("Configuration reload requested...", .{});
-                    reload.apply();
-                },
+                .reload, .tracked_reload => reload.apply(event == .tracked_reload),
             }
         }
     }

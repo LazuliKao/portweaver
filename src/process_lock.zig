@@ -112,6 +112,7 @@ pub fn shouldExitForTakeover() bool {
 pub const WaitResult = enum {
     shutdown,
     reload,
+    tracked_reload,
     firewall,
 };
 
@@ -123,6 +124,7 @@ pub fn waitForEvent() WaitResult {
             while (true) {
                 if (shutdown_requested.load(.acquire)) return .shutdown;
                 if (reload_requested.swap(false, .acq_rel)) return .reload;
+                if (tracked_requested.swap(false, .acq_rel)) return .tracked_reload;
                 compat.sleepNanos(std.time.ns_per_s);
             }
         };
@@ -131,6 +133,7 @@ pub fn waitForEvent() WaitResult {
         while (true) {
             if (shutdown_requested.load(.acquire)) return .shutdown;
             if (reload_requested.swap(false, .acq_rel)) return .reload;
+            if (tracked_requested.swap(false, .acq_rel)) return .tracked_reload;
             const wait_result = WaitForSingleObject(takeover_event, 500); // 500ms timeout
             switch (wait_result) {
                 windows_wait_object_0, windows_wait_abandoned => return .shutdown,
@@ -149,6 +152,7 @@ pub fn waitForEvent() WaitResult {
         while (true) {
             if (shutdown_requested.load(.acquire)) return .shutdown;
             if (reload_requested.swap(false, .acq_rel)) return .reload;
+            if (tracked_requested.swap(false, .acq_rel)) return .tracked_reload;
             if (firewall_requested.swap(false, .acq_rel)) return .firewall;
             if (pw_wake_wait() < 0) {
                 std.log.err("Could not wait on process notification pipe", .{});
@@ -185,6 +189,12 @@ pub fn initEventNotifications() !void {
 }
 
 var firewall_requested = std.atomic.Value(bool).init(false);
+var tracked_requested = std.atomic.Value(bool).init(false);
+
+pub fn requestTrackedReload() void {
+    tracked_requested.store(true, .release);
+    if (builtin.os.tag != .windows) pw_wake_notify();
+}
 
 pub fn requestFirewallRefresh() void {
     firewall_requested.store(true, .release);

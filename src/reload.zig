@@ -3,6 +3,18 @@ const build_options = @import("build_options");
 const config = @import("config/mod.zig");
 const RuntimeController = @import("runtime_controller.zig").RuntimeController;
 const process_lock = @import("process_lock.zig");
+const operations = @import("reload_operations.zig");
+var store: operations.Store = .{ .epoch = 0 };
+
+pub fn schedule() !operations.Id {
+    const id = try store.enqueue();
+    process_lock.requestTrackedReload();
+    return id;
+}
+
+pub fn lookup(id: []const u8) operations.Result {
+    return store.lookup(id);
+}
 
 /// UCI or JSON config source. The reload manager owns source metadata only;
 /// RuntimeController owns the live configuration and project lifecycle.
@@ -79,6 +91,7 @@ pub fn init(
     path: ?[]const u8,
 ) void {
     allocator = alloc;
+    @import("compat.zig").io().random(std.mem.asBytes(&store.epoch));
     controller = runtime;
     config_source = source;
     config_path = path;
@@ -100,24 +113,41 @@ pub fn deinit() void {
 
 /// Loads and validates a candidate config outside the control-plane lock, then
 /// transfers it to RuntimeController for the serialized lifecycle transition.
-pub fn apply() void {
-    const alloc = allocator orelse {
-        std.log.err("Reload: module not initialized", .{});
-        return;
-    };
-    const runtime = controller orelse {
-        std.log.err("Reload: runtime controller not initialized", .{});
-        return;
-    };
+pub fn apply(tracked_only: bool) void {
+    const has_requests = store.begin();
+    if (tracked_only and !has_requests) return;
+    const alloc = allocator.?;
+    const runtime = controller.?;
 
     std.log.info("Reload: reading configuration...", .{});
     var new_cfg = loadConfigFromSource(alloc) catch |err| {
         std.log.err("Reload: failed to load new config: {any}", .{err});
+        store.finish(.{ .status = .rejected, .generation = runtime.generation, .reason = switch (@as(anyerror, err)) {
+            error.OutOfMemory => .out_of_memory,
+            error.InvalidProject => .invalid_project,
+            else => .load_failed,
+        } });
         return;
     };
 
     const watched_before = runtime.watchEnabled();
-    _ = runtime.applyConfig(&new_cfg);
+    const report = runtime.applyConfig(&new_cfg);
+    store.finish(.{
+        .status = switch (report.status) {
+            .success => .applied,
+            .rejected => .rejected,
+            .degraded => .degraded,
+        },
+        .reason = switch (report.status) {
+            .success => null,
+            .rejected => .plan_failed,
+            .degraded => .activation_failed,
+        },
+        .generation = report.generation,
+        .changed_projects = report.changed_projects,
+        .failed_projects = report.failed_projects,
+        .failed_components = report.failed_components,
+    });
     const watched_after = runtime.watchEnabled();
     if (watched_before != watched_after) {
         stopWatcher();
@@ -130,7 +160,7 @@ fn loadConfigFromSource(alloc: std.mem.Allocator) !config.Config {
         const uci = @import("uci/mod.zig");
         var uci_ctx = try uci.UciContext.alloc();
         defer uci_ctx.free();
-        return config.loadFromUci(alloc, uci_ctx, "portweaver");
+        return @import("config/uci_loader.zig").loadWithPolicy(alloc, uci_ctx, "portweaver", .strict_reload);
     }
     if (config_source == .json) {
         return config.loadFromJsonFile(alloc, config_path orelse "config.json");

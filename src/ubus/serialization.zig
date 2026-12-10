@@ -194,8 +194,11 @@ pub fn wrapHandler(comptime func: anytype, comptime ArgsType: type, comptime pol
 
             const server = @import("server.zig");
             const state = server.g_state orelse return c.UBUS_STATUS_UNKNOWN_ERROR;
-            var request = server.RequestContext.init(state);
-            defer request.deinit();
+            // Handlers using *void need only process-owned operation metadata;
+            // they can accept and query requests while activation holds the controller.
+            const guarded = @typeInfo(@TypeOf(func)).@"fn".param_types[1].? != *void;
+            var request = if (guarded) server.RequestContext.init(state) else {};
+            defer if (guarded) request.deinit();
 
             var arena = std.heap.ArenaAllocator.init(state.allocator);
             defer arena.deinit();

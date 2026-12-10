@@ -6,6 +6,7 @@ pub const VersionInfo = struct {
     version: []const u8 = "1.0.0",
     uci_mode: bool = build_options.uci_mode,
     ubus_mode: bool = build_options.ubus_mode,
+    reload_operations_v1: bool = build_options.ubus_mode,
     frpc_mode: bool = build_options.frpc_mode,
     frps_mode: bool = build_options.frps_mode,
     rathole_client_mode: bool = build_options.rathole_client_mode,
