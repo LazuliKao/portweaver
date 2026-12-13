@@ -52,6 +52,16 @@ fn applyLinkOptimizationCmd(_: *std.Build, optimize: std.lang.Optimize) []const 
         return "-Wl,--gc-sections";
     }
 }
+/// Go runs its own compiler driver with CGO_CFLAGS, so the `--sysroot` given to
+/// `zig build` is never forwarded to cgo. On macOS, inject the SDK path so
+/// SDK-only headers such as <mach/mach_vm.h> resolve when cross-compiling the
+/// Go libraries.
+fn macosSdkCflags(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+    if (target.result.os.tag != .macos) return "";
+    const sdkroot = b.graph.environ_map.get("SDKROOT") orelse return "";
+    if (sdkroot.len == 0) return "";
+    return b.fmt("-isysroot {s} ", .{sdkroot});
+}
 fn addLibuv(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.Compile {
     // MIPS targets use -mabicalls by default (required by the N32/N64 ABI),
     // which is incompatible with -fno-PIC that Zig passes to static libs.
@@ -913,9 +923,10 @@ fn addGoLibrary(
         go_cmd.setEnvironmentVariable("CC", wrapperCommand(b, cc_wrapper));
         go_cmd.setEnvironmentVariable("CXX", wrapperCommand(b, cxx_wrapper));
         go_cmd.setEnvironmentVariable("AR", std.fs.path.basename(sourcePath(b, ar_wrapper)));
-        go_cmd.setEnvironmentVariable("CGO_CFLAGS", b.fmt("-static {s}", .{applyCOptimizationCmd(b, optimize)}));
-        go_cmd.setEnvironmentVariable("CGO_CXXFLAGS", b.fmt("-static {s}", .{applyCOptimizationCmd(b, optimize)}));
-        go_cmd.setEnvironmentVariable("CGO_LDFLAGS", b.fmt("-static {s}", .{applyLinkOptimizationCmd(b, optimize)}));
+        const sdk_cflags = macosSdkCflags(b, target);
+        go_cmd.setEnvironmentVariable("CGO_CFLAGS", b.fmt("{s}-static {s}", .{ sdk_cflags, applyCOptimizationCmd(b, optimize) }));
+        go_cmd.setEnvironmentVariable("CGO_CXXFLAGS", b.fmt("{s}-static {s}", .{ sdk_cflags, applyCOptimizationCmd(b, optimize) }));
+        go_cmd.setEnvironmentVariable("CGO_LDFLAGS", b.fmt("{s}-static {s}", .{ sdk_cflags, applyLinkOptimizationCmd(b, optimize) }));
     }
     return &go_cmd.step;
 }

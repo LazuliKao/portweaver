@@ -142,6 +142,16 @@ fn openDirectoryPath(path: []const u8) !std.Io.Dir {
         });
         has_owned_dir = true;
         _ = components.next();
+    } else if (path.len >= 1 and path[0] == '/') {
+        // A POSIX absolute root must be walked from the filesystem root. Opening
+        // its first component relative to the current directory would miss
+        // every path that does not happen to live under the cwd.
+        dir = try std.Io.Dir.cwd().openDir(compat.io(), "/", .{
+            .follow_symlinks = false,
+            .access_sub_paths = true,
+        });
+        has_owned_dir = true;
+        _ = components.next();
     }
     while (components.next()) |component| {
         if (component.len == 0) continue;
