@@ -8,6 +8,8 @@ const loop_manager = @import("impl/app_forward/loop_manager.zig");
 const event_log = @import("event_log.zig");
 const file_log = @import("file_log.zig");
 const compat = @import("compat.zig");
+const external_config = @import("impl/external_config.zig");
+const frp_config_file = @import("impl/frp_config_file.zig");
 
 const frpc_forward = if (build_options.frpc_mode) @import("impl/frpc_forward.zig") else struct {};
 const frps_forward = if (build_options.frps_mode) @import("impl/frps_forward.zig") else struct {};
@@ -210,6 +212,7 @@ pub const RuntimeController = struct {
     log_config_applied: bool = true,
     frpc_config_applied: bool = true,
     firewall_config_applied: bool = true,
+    external_digests: external_config.Digests,
     start_ts: u64,
     mutex: std.Io.Mutex = .init,
 
@@ -220,12 +223,15 @@ pub const RuntimeController = struct {
         errdefer owned_config.deinit(allocator);
         var app_loop_manager = try loop_manager.LoopManager.init(allocator);
         errdefer app_loop_manager.deinit();
+        var external_digests = external_config.Digests.init(allocator);
+        errdefer external_digests.deinit();
         const handles = try project_status.ProjectHandleList.initCapacity(allocator, owned_config.projects.len);
         return .{
             .allocator = allocator,
             .current_config = owned_config,
             .handles = handles,
             .app_loop_manager = app_loop_manager,
+            .external_digests = external_digests,
             .start_ts = currentTs(),
         };
     }
@@ -238,6 +244,7 @@ pub const RuntimeController = struct {
 
         project_status.stopAll(&self.handles);
         self.app_loop_manager.deinit();
+        self.external_digests.deinit();
         if (rathole_enabled) {
             rathole_forward.stop_all();
             @import("impl/librathole.zig").cleanup();
@@ -264,7 +271,13 @@ pub const RuntimeController = struct {
             std.log.warn("Failed to apply file logger configuration: {any}", .{err});
         };
         try self.createInitialHandlesLocked();
-        if (rathole_enabled) try rathole_forward.apply_config(self.allocator, &self.current_config);
+        var external = external_config.Contents.init(self.allocator);
+        defer external.deinit();
+        external.load(&self.current_config, .lenient) catch |err| {
+            std.log.warn("Startup: unable to load external configuration: {any}", .{err});
+            external.clear();
+        };
+        if (rathole_enabled) try rathole_forward.apply_config(self.allocator, &self.current_config, &external);
         self.firewall_config_applied = refreshFirewallRules(self.allocator, &self.current_config);
         if (!self.firewall_config_applied) {
             self.last_apply.status = .degraded;
@@ -276,11 +289,15 @@ pub const RuntimeController = struct {
             };
         }
         if (build_options.frps_mode) {
-            frps_forward.startConfiguredServers(self.allocator, &self.current_config.frps_nodes) catch |err| {
+            frps_forward.startConfiguredServers(self.allocator, &self.current_config.frps_nodes, &external) catch |err| {
                 std.log.warn("Failed to start configured FRPS servers: {any}", .{err});
             };
         }
-        const app_started = try self.startForwardingLocked();
+        const app_started = try self.startForwardingLocked(&external);
+        self.external_digests.replaceFrom(&external) catch |err| {
+            std.log.warn("Startup: unable to record external configuration digests: {any}", .{err});
+            self.external_digests.clear();
+        };
         return app_started or
             (build_options.frpc_mode and frpc_forward.hasStartedServices()) or
             (build_options.frps_mode and frps_forward.hasStartedServices()) or
@@ -372,7 +389,13 @@ pub const RuntimeController = struct {
                 };
             }
             if (build_options.frpc_mode) {
-                frpc_forward.startForwarding(project, &self.controller.current_config.frpc_nodes) catch |err| {
+                var external = external_config.Contents.init(self.controller.allocator);
+                defer external.deinit();
+                external.load(&self.controller.current_config, .lenient) catch |err| {
+                    std.log.warn("ubus: unable to load external configuration: {any}", .{err});
+                    external.clear();
+                };
+                frpc_forward.startForwarding(project, &self.controller.current_config.frpc_nodes, &external) catch |err| {
                     std.log.warn("ubus: failed to restart FRPC for project {d}: {any}", .{ id, err });
                     event_log.logEventFmt(.frpc_error, @intCast(id), "Project {d}: FRPC setup failed", .{id + 1});
                     return err;
@@ -431,7 +454,7 @@ pub const RuntimeController = struct {
         }
     }
 
-    fn startForwardingLocked(self: *RuntimeController) !bool {
+    fn startForwardingLocked(self: *RuntimeController, external: ?*const external_config.Contents) !bool {
         var has_app_forward = false;
         var frpc_failed = false;
         if (build_options.frpc_mode) frpc_forward.initialize(self.allocator);
@@ -444,14 +467,14 @@ pub const RuntimeController = struct {
             startForwardingForHandle(handle, &self.app_loop_manager);
             if (handle.getProjectRuntimeInfo().active_ports > 0) has_app_forward = true;
             if (build_options.frpc_mode) {
-                frpc_forward.startForwarding(handle, &self.current_config.frpc_nodes) catch |err| {
+                frpc_forward.startForwarding(handle, &self.current_config.frpc_nodes, external) catch |err| {
                     frpc_failed = true;
                     std.log.err("Failed to start FRPC forwarding for project {d} ({s}): {any}", .{ handle.id + 1, handle.cfg.remark, err });
                 };
             }
         }
         if (build_options.frpc_mode) {
-            frpc_forward.startConfiguredClients(&self.current_config.frpc_nodes) catch |err| {
+            frpc_forward.startConfiguredClients(&self.current_config.frpc_nodes, external) catch |err| {
                 frpc_failed = true;
                 std.log.warn("Failed to start configured FRPC clients: {any}", .{err});
             };
@@ -489,8 +512,8 @@ pub const RuntimeController = struct {
         var ddns_failed = false;
         var logger_failed = false;
         if (build_options.frpc_mode) frpc_failed = frpc_forward.removeClients(&plan.frpc_affected) != 0;
-        if (build_options.frps_mode) frps_failed = releaseFrpsNodes(old_cfg, new_cfg) != 0;
-        if (rathole_enabled) rathole_forward.stop_changed(old_cfg, new_cfg);
+        if (build_options.frps_mode) frps_failed = releaseFrpsNodes(old_cfg, new_cfg, &plan.frps_affected) != 0;
+        if (rathole_enabled) rathole_forward.stop_changed(old_cfg, new_cfg, &plan.rathole_client_affected, &plan.rathole_server_affected);
 
         for (self.handles.items, 0..) |handle, old_index| {
             if (plan.old_matched[old_index]) continue;
@@ -532,23 +555,24 @@ pub const RuntimeController = struct {
             if (handle.startup_status == .failed or handle.startup_status == .partial) failed_projects += 1;
         }
 
+        // Servers must be up before the clients that dial them are started.
+        if (build_options.frps_mode) frps_failed = activateFrpsNodes(self.allocator, old_cfg, new_cfg, &plan.frps_affected, &plan.external) != 0 or frps_failed;
         if (build_options.frpc_mode) {
             for (self.handles.items) |handle| {
                 if (!handle.cfg.enabled) continue;
-                frpc_forward.startForwardingForNodes(handle, &new_cfg.frpc_nodes, &plan.frpc_affected) catch |err| {
+                frpc_forward.startForwardingForNodes(handle, &new_cfg.frpc_nodes, &plan.frpc_affected, &plan.external) catch |err| {
                     frpc_failed = true;
                     std.log.warn("Reload: failed to rebuild affected FRPC proxies for project {d}: {any}", .{ handle.id + 1, err });
                 };
             }
-            frpc_forward.startConfiguredClientsForNodes(&new_cfg.frpc_nodes, &plan.frpc_affected) catch |err| {
+            frpc_forward.startConfiguredClientsForNodes(&new_cfg.frpc_nodes, &plan.frpc_affected, &plan.external) catch |err| {
                 frpc_failed = true;
                 std.log.warn("Reload: failed to start affected FRPC clients: {any}", .{err});
             };
             self.frpc_config_applied = !frpc_failed;
         }
 
-        if (build_options.frps_mode) frps_failed = activateFrpsNodes(self.allocator, old_cfg, new_cfg) != 0 or frps_failed;
-        if (rathole_enabled) rathole_failed = rathole_forward.start_changed(self.allocator, new_cfg) != 0;
+        if (rathole_enabled) rathole_failed = rathole_forward.start_changed(self.allocator, new_cfg, &plan.external) != 0;
         const full_firewall = !self.firewall_config_applied or old_cfg.use_nftables != new_cfg.use_nftables;
         self.firewall_config_applied = if (full_firewall or new_cfg.use_nftables or plan.firewall_affected.count() != 0)
             applyFirewall(self.allocator, new_cfg, if (full_firewall) null else &plan.firewall_affected, full_firewall)
@@ -578,6 +602,12 @@ pub const RuntimeController = struct {
             @intFromBool(ddns_failed) +
             @intFromBool(logger_failed);
 
+        if (!frpc_failed and !frps_failed and !rathole_failed) {
+            self.external_digests.replaceFrom(&plan.external) catch |err| {
+                std.log.warn("Reload: unable to record external configuration digests: {any}", .{err});
+                self.external_digests.clear();
+            };
+        }
         old_cfg.deinit(self.allocator);
         self.current_config = new_cfg.*;
         self.generation +%= 1;
@@ -776,7 +806,11 @@ const ProjectReloadPlan = struct {
     changed_new: []bool,
     added_new: []bool,
     frpc_affected: StringSet,
+    frps_affected: StringSet,
+    rathole_client_affected: StringSet,
+    rathole_server_affected: StringSet,
     firewall_affected: StringSet,
+    external: external_config.Contents,
     changed_count: u32,
     handles_transferred: bool = false,
 
@@ -822,8 +856,17 @@ const ProjectReloadPlan = struct {
         @memset(added_new, false);
         var frpc_affected = StringSet.init(allocator);
         errdefer frpc_affected.deinit();
+        var frps_affected = StringSet.init(allocator);
+        errdefer frps_affected.deinit();
+        var rathole_client_affected = StringSet.init(allocator);
+        errdefer rathole_client_affected.deinit();
+        var rathole_server_affected = StringSet.init(allocator);
+        errdefer rathole_server_affected.deinit();
         var firewall_affected = StringSet.init(allocator);
         errdefer firewall_affected.deinit();
+        var external = external_config.Contents.init(allocator);
+        errdefer external.deinit();
+        try external.load(new_cfg, .strict);
 
         errdefer {
             for (new_handles.items, 0..) |handle, index| {
@@ -889,6 +932,10 @@ const ProjectReloadPlan = struct {
         }
 
         try collectChangedFrpcNodes(&frpc_affected, &controller.current_config, new_cfg);
+        try external.collectChanged(&controller.external_digests, .frpc, &frpc_affected);
+        try external.collectChanged(&controller.external_digests, .frps, &frps_affected);
+        try external.collectChanged(&controller.external_digests, .rathole_client, &rathole_client_affected);
+        try external.collectChanged(&controller.external_digests, .rathole_server, &rathole_server_affected);
         if (build_options.frpc_mode and !controller.frpc_config_applied) {
             try collectAllFrpcNodes(&frpc_affected, &controller.current_config);
             try collectAllFrpcNodes(&frpc_affected, new_cfg);
@@ -903,7 +950,11 @@ const ProjectReloadPlan = struct {
             .changed_new = changed_new,
             .added_new = added_new,
             .frpc_affected = frpc_affected,
+            .frps_affected = frps_affected,
+            .rathole_client_affected = rathole_client_affected,
+            .rathole_server_affected = rathole_server_affected,
             .firewall_affected = firewall_affected,
+            .external = external,
             .changed_count = changed_count,
         };
     }
@@ -928,7 +979,11 @@ const ProjectReloadPlan = struct {
         self.allocator.free(self.changed_new);
         self.allocator.free(self.added_new);
         self.frpc_affected.deinit();
+        self.frps_affected.deinit();
+        self.rathole_client_affected.deinit();
+        self.rathole_server_affected.deinit();
         self.firewall_affected.deinit();
+        self.external.deinit();
         self.* = undefined;
     }
 };
@@ -1119,29 +1174,45 @@ fn applyFirewall(allocator: std.mem.Allocator, cfg: *const config.Config, affect
     return true;
 }
 
-fn releaseFrpsNodes(old_cfg: *const config.Config, new_cfg: *const config.Config) u32 {
+fn releaseFrpsNodes(
+    old_cfg: *const config.Config,
+    new_cfg: *const config.Config,
+    affected: *const StringSet,
+) u32 {
     var failures: u32 = 0;
     var old_it = old_cfg.frps_nodes.iterator();
     while (old_it.next()) |entry| {
         const replacement = new_cfg.frps_nodes.get(entry.key_ptr.*);
         if (!entry.value_ptr.enabled) continue;
+        if (affected.contains(entry.key_ptr.*)) {
+            if (!frps_forward.removeServer(entry.key_ptr.*)) failures += 1;
+            continue;
+        }
         if (replacement != null and replacement.?.enabled and frpsNodeUnchanged(entry.value_ptr.*, replacement.?, old_cfg, new_cfg)) continue;
         if (!frps_forward.removeServer(entry.key_ptr.*)) failures += 1;
     }
     return failures;
 }
 
-fn activateFrpsNodes(allocator: std.mem.Allocator, old_cfg: *const config.Config, new_cfg: *const config.Config) u32 {
+fn activateFrpsNodes(
+    allocator: std.mem.Allocator,
+    old_cfg: *const config.Config,
+    new_cfg: *const config.Config,
+    affected: *const StringSet,
+    contents: ?*const external_config.Contents,
+) u32 {
     var failures: u32 = 0;
     var new_it = new_cfg.frps_nodes.iterator();
     while (new_it.next()) |entry| {
         const name = entry.key_ptr.*;
         const new_node = entry.value_ptr.*;
         if (!new_node.enabled) continue;
-        if (old_cfg.frps_nodes.get(name)) |old_node| {
-            if (old_node.enabled and frpsNodeUnchanged(old_node, new_node, old_cfg, new_cfg) and frps_forward.isServerStarted(name)) continue;
+        if (!affected.contains(name)) {
+            if (old_cfg.frps_nodes.get(name)) |old_node| {
+                if (old_node.enabled and frpsNodeUnchanged(old_node, new_node, old_cfg, new_cfg) and frps_forward.isServerStarted(name)) continue;
+            }
         }
-        frps_forward.startServer(allocator, name, new_node) catch |err| {
+        frps_forward.startServer(allocator, name, new_node, contents) catch |err| {
             failures += 1;
             std.log.warn("Reload: failed to start FRPS node {s}: {any}", .{ name, err });
         };
@@ -1230,6 +1301,56 @@ fn addTestFrpcNode(
     const path = if (mode == .external_file) try allocator.dupe(u8, "/etc/portweaver/frpc.toml") else "";
     errdefer if (path.len != 0) allocator.free(path);
     try nodes.put(key, .{ .source = .{ .mode = mode, .path = path } });
+}
+
+/// Absolute, forward-slash root that satisfies the external configuration
+/// path rules on every host, including Windows drive-qualified paths.
+const TestExternalRoot = struct {
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    allocator: std.mem.Allocator,
+
+    fn create(allocator: std.mem.Allocator) !TestExternalRoot {
+        const io = std.testing.io;
+        const tmp = std.testing.tmpDir(.{});
+        const cwd = try std.process.currentPathAlloc(io, allocator);
+        defer allocator.free(cwd);
+        const slashes = try allocator.dupe(u8, cwd);
+        defer allocator.free(slashes);
+        for (slashes) |*byte| {
+            if (byte.* == 92) byte.* = '/';
+        }
+        const root = try std.fmt.allocPrint(allocator, "{s}/.zig-cache/tmp/{s}", .{ slashes, tmp.sub_path });
+        return .{ .tmp = tmp, .root = root, .allocator = allocator };
+    }
+
+    fn path(self: *const TestExternalRoot, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.root, name });
+    }
+
+    fn write(self: *const TestExternalRoot, name: []const u8, content: []const u8) !void {
+        var file = try self.tmp.dir.createFile(std.testing.io, name, .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, content);
+    }
+
+    fn deinit(self: *TestExternalRoot) void {
+        self.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+};
+
+fn addTestExternalFrpcNode(
+    allocator: std.mem.Allocator,
+    nodes: *std.StringHashMap(config.FrpcNode),
+    name: []const u8,
+    path: []const u8,
+) !void {
+    const key = try allocator.dupe(u8, name);
+    errdefer allocator.free(key);
+    const owned_path = try allocator.dupe(u8, path);
+    errdefer allocator.free(owned_path);
+    try nodes.put(key, .{ .source = .{ .mode = .external_file, .path = owned_path } });
 }
 
 fn addTestFrpcMapping(allocator: std.mem.Allocator, project: *config.Project, node_name: []const u8) !void {
@@ -1577,17 +1698,29 @@ test "project reload plan retries degraded application forwarding" {
 
 test "FRP config root changes affect only external-file nodes" {
     const allocator = std.testing.allocator;
+    var old_root = try TestExternalRoot.create(allocator);
+    defer old_root.deinit();
+    var new_root = try TestExternalRoot.create(allocator);
+    defer new_root.deinit();
+    const frpc_toml = "serverAddr = \"127.0.0.1\"\nserverPort = 7000\n";
+    try old_root.write("frpc.toml", frpc_toml);
+    try new_root.write("frpc.toml", frpc_toml);
+
     var controller = try RuntimeController.init(allocator, try makeTestConfig(allocator, "project", false));
     defer controller.deinit();
-    controller.current_config.frp_config_root = try allocator.dupe(u8, "/old-root");
-    try addTestFrpcNode(allocator, &controller.current_config.frpc_nodes, "external", .external_file);
+    controller.current_config.frp_config_root = try allocator.dupe(u8, old_root.root);
+    const old_path = try old_root.path("frpc.toml");
+    defer allocator.free(old_path);
+    try addTestExternalFrpcNode(allocator, &controller.current_config.frpc_nodes, "external", old_path);
     try addTestFrpcNode(allocator, &controller.current_config.frpc_nodes, "builtin", .builtin);
     try controller.createInitialHandlesLocked();
 
     var candidate = try makeTestConfig(allocator, "project", false);
     defer candidate.deinit(allocator);
-    candidate.frp_config_root = try allocator.dupe(u8, "/new-root");
-    try addTestFrpcNode(allocator, &candidate.frpc_nodes, "external", .external_file);
+    candidate.frp_config_root = try allocator.dupe(u8, new_root.root);
+    const new_path = try new_root.path("frpc.toml");
+    defer allocator.free(new_path);
+    try addTestExternalFrpcNode(allocator, &candidate.frpc_nodes, "external", new_path);
     try addTestFrpcNode(allocator, &candidate.frpc_nodes, "builtin", .builtin);
     var plan = try ProjectReloadPlan.init(allocator, &controller, &candidate);
     defer plan.deinit();
@@ -1622,4 +1755,131 @@ test "failed FRPC application retries every configured and referenced node" {
     try std.testing.expect(plan.frpc_affected.contains("configured"));
     try std.testing.expect(plan.frpc_affected.contains("referenced-only"));
     try std.testing.expectEqual(@as(usize, 2), plan.frpc_affected.count());
+}
+
+test "external configuration content changes affect only the rewritten node" {
+    if (!build_options.frpc_mode) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var root = try TestExternalRoot.create(allocator);
+    defer root.deinit();
+    const first_toml = "serverAddr = \"127.0.0.1\"\nserverPort = 7000\n";
+    const second_toml = "serverAddr = \"127.0.0.1\"\nserverPort = 7001\n";
+    try root.write("first.toml", first_toml);
+    try root.write("second.toml", second_toml);
+
+    const first_path = try root.path("first.toml");
+    defer allocator.free(first_path);
+    const second_path = try root.path("second.toml");
+    defer allocator.free(second_path);
+
+    var controller = try RuntimeController.init(allocator, try makeTestConfig(allocator, "project", false));
+    defer controller.deinit();
+    controller.current_config.frp_config_root = try allocator.dupe(u8, root.root);
+    try addTestExternalFrpcNode(allocator, &controller.current_config.frpc_nodes, "first", first_path);
+    try addTestExternalFrpcNode(allocator, &controller.current_config.frpc_nodes, "second", second_path);
+    try controller.createInitialHandlesLocked();
+
+    var baseline = external_config.Contents.init(allocator);
+    defer baseline.deinit();
+    try baseline.load(&controller.current_config, .strict);
+    try controller.external_digests.replaceFrom(&baseline);
+
+    var candidate = try makeTestConfig(allocator, "project", false);
+    defer candidate.deinit(allocator);
+    candidate.frp_config_root = try allocator.dupe(u8, root.root);
+    try addTestExternalFrpcNode(allocator, &candidate.frpc_nodes, "first", first_path);
+    try addTestExternalFrpcNode(allocator, &candidate.frpc_nodes, "second", second_path);
+
+    {
+        var plan = try ProjectReloadPlan.init(allocator, &controller, &candidate);
+        defer plan.deinit();
+        try std.testing.expectEqual(@as(usize, 0), plan.frpc_affected.count());
+    }
+
+    // An atomic replacement with identical content must not restart the node.
+    try frp_config_file.write(root.root, second_path, second_toml);
+    {
+        var plan = try ProjectReloadPlan.init(allocator, &controller, &candidate);
+        defer plan.deinit();
+        try std.testing.expectEqual(@as(usize, 0), plan.frpc_affected.count());
+    }
+
+    const rewritten = "serverAddr = \"127.0.0.2\"\nserverPort = 7001\n";
+    try frp_config_file.write(root.root, second_path, rewritten);
+    {
+        var plan = try ProjectReloadPlan.init(allocator, &controller, &candidate);
+        defer plan.deinit();
+        try std.testing.expect(plan.frpc_affected.contains("second"));
+        try std.testing.expect(!plan.frpc_affected.contains("first"));
+    }
+
+    // An in-place rewrite is detected the same way.
+    try root.write("second.toml", first_toml);
+    {
+        var plan = try ProjectReloadPlan.init(allocator, &controller, &candidate);
+        defer plan.deinit();
+        try std.testing.expect(plan.frpc_affected.contains("second"));
+        try std.testing.expect(!plan.frpc_affected.contains("first"));
+    }
+}
+
+test "unreadable external configuration rejects the candidate" {
+    if (!build_options.frpc_mode) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var root = try TestExternalRoot.create(allocator);
+    defer root.deinit();
+    try root.write("present.toml", "serverAddr = \"127.0.0.1\"\nserverPort = 7000\n");
+
+    const present_path = try root.path("present.toml");
+    defer allocator.free(present_path);
+    const missing_path = try root.path("missing.toml");
+    defer allocator.free(missing_path);
+
+    var controller = try RuntimeController.init(allocator, try makeTestConfig(allocator, "project", false));
+    defer controller.deinit();
+    controller.current_config.frp_config_root = try allocator.dupe(u8, root.root);
+    try addTestExternalFrpcNode(allocator, &controller.current_config.frpc_nodes, "present", present_path);
+    try controller.createInitialHandlesLocked();
+
+    var candidate = try makeTestConfig(allocator, "project", false);
+    defer candidate.deinit(allocator);
+    candidate.frp_config_root = try allocator.dupe(u8, root.root);
+    try addTestExternalFrpcNode(allocator, &candidate.frpc_nodes, "present", present_path);
+    try addTestExternalFrpcNode(allocator, &candidate.frpc_nodes, "missing", missing_path);
+
+    try std.testing.expectError(error.FileNotFound, ProjectReloadPlan.init(allocator, &controller, &candidate));
+}
+
+test "applyConfig keeps the running generation when an external configuration is unreadable" {
+    if (!build_options.frpc_mode) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var root = try TestExternalRoot.create(allocator);
+    defer root.deinit();
+    try root.write("present.toml", "serverAddr = \"127.0.0.1\"\nserverPort = 7000\n");
+
+    const present_path = try root.path("present.toml");
+    defer allocator.free(present_path);
+    const missing_path = try root.path("missing.toml");
+    defer allocator.free(missing_path);
+
+    var controller = try RuntimeController.init(allocator, try makeTestConfig(allocator, "project", false));
+    defer controller.deinit();
+    controller.current_config.frp_config_root = try allocator.dupe(u8, root.root);
+    try addTestExternalFrpcNode(allocator, &controller.current_config.frpc_nodes, "present", present_path);
+    try controller.createInitialHandlesLocked();
+
+    const generation_before = controller.generation;
+    var candidate = try makeTestConfig(allocator, "project", false);
+    candidate.frp_config_root = try allocator.dupe(u8, root.root);
+    try addTestExternalFrpcNode(allocator, &candidate.frpc_nodes, "present", present_path);
+    try addTestExternalFrpcNode(allocator, &candidate.frpc_nodes, "missing", missing_path);
+
+    const report = controller.applyConfig(&candidate);
+    try std.testing.expectEqual(ApplyStatus.rejected, report.status);
+    try std.testing.expectEqual(generation_before, controller.generation);
+    try std.testing.expect(controller.current_config.frpc_nodes.contains("present"));
+    try std.testing.expect(!controller.current_config.frpc_nodes.contains("missing"));
 }

@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,7 +128,7 @@ func (l *serverRingBufferLogger) Write(p []byte) (n int, err error) {
 
 //export FrpsInit
 func FrpsInit() {
-	fmt.Println("FRP server library initialized.")
+	fmt.Fprintln(os.Stderr, "FRP server library initialized.")
 }
 
 //export FrpsCreateServer
@@ -226,6 +227,12 @@ func FrpsCreateServer(cConfig *C.FrpsConfig) C.int {
 		name = C.GoString(cConfig.server_name)
 	}
 
+	// Without Complete() the transport defaults stay unset, so a built-in server
+	// cannot serve a peer created from a configuration file.
+	if err := cfg.Complete(); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to complete FRPS configuration: %v\n", err)
+		return -1
+	}
 	return createServer(&cfg, name)
 }
 
@@ -237,12 +244,12 @@ func FrpsCreateServerFromFile(path *C.char, format *C.char, name *C.char) C.int 
 
 	content, err := frpconfig.LoadFileContentWithTemplate(C.GoString(path), frpconfig.GetValues())
 	if err != nil {
-		fmt.Printf("Failed to load FRPS configuration file: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to load FRPS configuration file: %v\n", err)
 		return -1
 	}
 	cfg, err := parseServerConfig(content, C.GoString(format))
 	if err != nil {
-		fmt.Printf("Failed to parse FRPS configuration file: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to parse FRPS configuration file: %v\n", err)
 		return -1
 	}
 
@@ -261,12 +268,12 @@ func FrpsCreateServerFromContent(content *C.char, format *C.char, name *C.char) 
 
 	rendered, err := frpconfig.RenderWithTemplate([]byte(C.GoString(content)), frpconfig.GetValues())
 	if err != nil {
-		fmt.Printf("Failed to render FRPS configuration content: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to render FRPS configuration content: %v\n", err)
 		return -1
 	}
 	cfg, err := parseServerConfig(rendered, C.GoString(format))
 	if err != nil {
-		fmt.Printf("Failed to parse FRPS configuration content: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to parse FRPS configuration content: %v\n", err)
 		return -1
 	}
 
@@ -359,7 +366,7 @@ func FrpsStartServer(serverID C.int) C.int {
 
 	svr, err := server.NewService(wrapper.ctx, wrapper.config)
 	if err != nil {
-		fmt.Printf("Failed to create frp server service: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to create frp server service: %v\n", err)
 		return -2
 	}
 
@@ -394,6 +401,9 @@ func FrpsStopServer(serverID C.int) C.int {
 	}
 
 	if wrapper.service != nil {
+		// Cancelling the context does not unblock the accept loop, so the bind
+		// port stays bound until the service is closed explicitly.
+		_ = wrapper.service.Close()
 		wrapper.service = nil
 	}
 
@@ -421,6 +431,7 @@ func FrpsDestroyServer(serverID C.int) C.int {
 	}
 
 	if wrapper.service != nil {
+		_ = wrapper.service.Close()
 		wrapper.service = nil
 	}
 

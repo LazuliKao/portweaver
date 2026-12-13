@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"os"
 	"sync"
 
 	"github.com/fatedier/frp/pkg/util/log"
@@ -58,7 +60,7 @@ func (d *prefixDispatchWriter) Write(p []byte) (int, error) {
 	pwIdx := bytes.Index(p, []byte("[pw:"))
 	if pwIdx == -1 {
 		// No token at all, treat as global log
-		fmt.Println(string(p))
+		fmt.Fprintln(os.Stderr, string(p))
 		return len(p), nil
 	}
 
@@ -66,7 +68,7 @@ func (d *prefixDispatchWriter) Write(p []byte) (int, error) {
 	// Format: [pw:xxxxxxxxxxxxxxxx]
 	if pwIdx+20 >= len(p) || p[pwIdx+20] != ']' {
 		// Malformed token
-		fmt.Println(string(p))
+		fmt.Fprintln(os.Stderr, string(p))
 		return len(p), nil
 	}
 	routingID := string(p[pwIdx+4 : pwIdx+20])
@@ -78,7 +80,7 @@ func (d *prefixDispatchWriter) Write(p []byte) (int, error) {
 
 	if !ok {
 		// Unknown routing ID
-		fmt.Println(string(p))
+		fmt.Fprintln(os.Stderr, string(p))
 		return len(p), nil
 	}
 
@@ -141,7 +143,9 @@ func initSharedLogger(logLevel string) {
 			tokens:  make(map[string][]byte),
 		}
 		sharedLoggerInit = true
-		log.InitLogger("", logLevel, 7, true)
+		// An empty path makes frp open a rotating "default.log" in the working
+		// directory; "console" skips the file and the dispatcher replaces output.
+		log.InitLogger("console", logLevel, 7, true)
 		log.Logger = log.Logger.WithOptions(golib_log.WithOutput(dispatchWriter))
 	}
 }
@@ -167,5 +171,7 @@ func resetSharedLogger() {
 
 	dispatchWriter = nil
 	sharedLoggerInit = false
-	log.InitLogger("", "info", 7, true)
+	log.InitLogger("console", "info", 7, true)
+	// golib defaults to stdout, which would corrupt the Zig test runner IPC.
+	log.Logger = log.Logger.WithOptions(golib_log.WithOutput(io.Discard))
 }

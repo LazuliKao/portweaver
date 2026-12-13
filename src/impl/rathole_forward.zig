@@ -4,6 +4,7 @@ const config = @import("../config/types.zig");
 const compat = @import("../compat.zig");
 const lib = @import("librathole.zig");
 const config_file = @import("frp_config_file.zig");
+const external_config = @import("external_config.zig");
 
 pub const Mode = enum { client, server };
 pub const Status = struct {
@@ -84,11 +85,23 @@ pub fn validate_toml_path(path: []const u8) !void {
     if (!std.mem.endsWith(u8, path, ".toml")) return error.InvalidArgument;
 }
 
-fn node_toml(allocator: std.mem.Allocator, comptime mode: Mode, root: []const u8, name: []const u8, node: anytype, services: anytype) ![]u8 {
+fn node_toml(
+    allocator: std.mem.Allocator,
+    comptime mode: Mode,
+    root: []const u8,
+    name: []const u8,
+    node: anytype,
+    services: anytype,
+    contents: ?*const external_config.Contents,
+) ![]u8 {
     return switch (node.source.mode) {
         .builtin => render_config(allocator, mode, name, node, services),
         .external_file => blk: {
             try validate_toml_path(node.source.path);
+            if (contents) |provided| {
+                const kind: external_config.Kind = if (mode == .client) .rathole_client else .rathole_server;
+                if (provided.get(kind, name)) |entry| break :blk try allocator.dupe(u8, entry.content);
+            }
             break :blk config_file.read(allocator, root, node.source.path);
         },
         .external_uci => allocator.dupe(u8, node.source.content),
@@ -106,8 +119,16 @@ pub fn validate_toml(allocator: std.mem.Allocator, mode: Mode, content: []const 
     defer instance.deinit();
 }
 
-fn start_node(allocator: std.mem.Allocator, comptime mode: Mode, root: []const u8, name: []const u8, node: anytype, services: anytype) !void {
-    const toml = try node_toml(allocator, mode, root, name, node, services);
+fn start_node(
+    allocator: std.mem.Allocator,
+    comptime mode: Mode,
+    root: []const u8,
+    name: []const u8,
+    node: anytype,
+    services: anytype,
+    contents: ?*const external_config.Contents,
+) !void {
+    const toml = try node_toml(allocator, mode, root, name, node, services, contents);
     defer allocator.free(toml);
     const owned_name = try allocator.dupe(u8, name);
     errdefer allocator.free(owned_name);
@@ -160,7 +181,10 @@ fn services_eql_for_node(comptime T: type, old_services: []const T, new_services
     return old_count == new_count;
 }
 
-fn client_node_unchanged(name: []const u8, old_cfg: *const config.Config, new_cfg: *const config.Config) bool {
+fn client_node_unchanged(name: []const u8, old_cfg: *const config.Config, new_cfg: *const config.Config, affected: ?*const std.StringHashMap(void)) bool {
+    if (affected) |names| {
+        if (names.contains(name)) return false;
+    }
     const old_node = old_cfg.rathole_client_nodes.get(name) orelse return false;
     const new_node = new_cfg.rathole_client_nodes.get(name) orelse return false;
     if (!old_node.enabled or !new_node.enabled or !old_node.eql(new_node)) return false;
@@ -169,7 +193,10 @@ fn client_node_unchanged(name: []const u8, old_cfg: *const config.Config, new_cf
     return services_eql_for_node(config.RatholeClientService, old_cfg.rathole_client_services, new_cfg.rathole_client_services, name);
 }
 
-fn server_node_unchanged(name: []const u8, old_cfg: *const config.Config, new_cfg: *const config.Config) bool {
+fn server_node_unchanged(name: []const u8, old_cfg: *const config.Config, new_cfg: *const config.Config, affected: ?*const std.StringHashMap(void)) bool {
+    if (affected) |names| {
+        if (names.contains(name)) return false;
+    }
     const old_node = old_cfg.rathole_server_nodes.get(name) orelse return false;
     const new_node = new_cfg.rathole_server_nodes.get(name) orelse return false;
     if (!old_node.enabled or !new_node.enabled or !old_node.eql(new_node)) return false;
@@ -180,7 +207,12 @@ fn server_node_unchanged(name: []const u8, old_cfg: *const config.Config, new_cf
 
 /// Stops only instances whose node or rendered service set changed. Callers
 /// invoke `start_changed` after all release-phase operations complete.
-pub fn stop_changed(old_cfg: *const config.Config, new_cfg: *const config.Config) void {
+pub fn stop_changed(
+    old_cfg: *const config.Config,
+    new_cfg: *const config.Config,
+    affected_clients: ?*const std.StringHashMap(void),
+    affected_servers: ?*const std.StringHashMap(void),
+) void {
     lock.lockUncancelable(compat.io());
     defer lock.unlock(compat.io());
     const allocator = owner orelse return;
@@ -190,8 +222,8 @@ pub fn stop_changed(old_cfg: *const config.Config, new_cfg: *const config.Config
         index -= 1;
         const holder = &instances.items[index];
         const unchanged = switch (holder.mode) {
-            .client => client_node_unchanged(holder.name, old_cfg, new_cfg),
-            .server => server_node_unchanged(holder.name, old_cfg, new_cfg),
+            .client => client_node_unchanged(holder.name, old_cfg, new_cfg, affected_clients),
+            .server => server_node_unchanged(holder.name, old_cfg, new_cfg, affected_servers),
         };
         if (unchanged) continue;
         holder.instance.deinit();
@@ -202,7 +234,11 @@ pub fn stop_changed(old_cfg: *const config.Config, new_cfg: *const config.Config
 
 /// Starts enabled nodes not retained by `stop_changed`. Returns the number of
 /// nodes that failed to activate so reload can report degraded state.
-pub fn start_changed(allocator: std.mem.Allocator, cfg: *const config.Config) u32 {
+pub fn start_changed(
+    allocator: std.mem.Allocator,
+    cfg: *const config.Config,
+    contents: ?*const external_config.Contents,
+) u32 {
     lock.lockUncancelable(compat.io());
     defer lock.unlock(compat.io());
     if (owner == null) owner = allocator;
@@ -212,7 +248,7 @@ pub fn start_changed(allocator: std.mem.Allocator, cfg: *const config.Config) u3
         var iterator = cfg.rathole_server_nodes.iterator();
         while (iterator.next()) |entry| {
             if (!entry.value_ptr.enabled or has_instance(.server, entry.key_ptr.*)) continue;
-            start_node(allocator, .server, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_server_services) catch |err| {
+            start_node(allocator, .server, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_server_services, contents) catch |err| {
                 failures += 1;
                 std.log.err("Reload: failed to start Rathole server {s}: {any}", .{ entry.key_ptr.*, err });
             };
@@ -222,7 +258,7 @@ pub fn start_changed(allocator: std.mem.Allocator, cfg: *const config.Config) u3
         var iterator = cfg.rathole_client_nodes.iterator();
         while (iterator.next()) |entry| {
             if (!entry.value_ptr.enabled or has_instance(.client, entry.key_ptr.*)) continue;
-            start_node(allocator, .client, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_client_services) catch |err| {
+            start_node(allocator, .client, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_client_services, contents) catch |err| {
                 failures += 1;
                 std.log.err("Reload: failed to start Rathole client {s}: {any}", .{ entry.key_ptr.*, err });
             };
@@ -232,7 +268,11 @@ pub fn start_changed(allocator: std.mem.Allocator, cfg: *const config.Config) u3
 }
 
 /// Rebuilds only Rathole instances; callers serialize this with config reload.
-pub fn apply_config(allocator: std.mem.Allocator, cfg: *const config.Config) !void {
+pub fn apply_config(
+    allocator: std.mem.Allocator,
+    cfg: *const config.Config,
+    contents: ?*const external_config.Contents,
+) !void {
     lock.lockUncancelable(compat.io());
     defer lock.unlock(compat.io());
     stop_locked();
@@ -241,13 +281,13 @@ pub fn apply_config(allocator: std.mem.Allocator, cfg: *const config.Config) !vo
     if (options.rathole_server_mode) {
         var iterator = cfg.rathole_server_nodes.iterator();
         while (iterator.next()) |entry| {
-            if (entry.value_ptr.enabled) try start_node(allocator, .server, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_server_services);
+            if (entry.value_ptr.enabled) try start_node(allocator, .server, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_server_services, contents);
         }
     }
     if (options.rathole_client_mode) {
         var iterator = cfg.rathole_client_nodes.iterator();
         while (iterator.next()) |entry| {
-            if (entry.value_ptr.enabled) try start_node(allocator, .client, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_client_services);
+            if (entry.value_ptr.enabled) try start_node(allocator, .client, cfg.frpConfigRoot(), entry.key_ptr.*, entry.value_ptr.*, cfg.rathole_client_services, contents);
         }
     }
 }

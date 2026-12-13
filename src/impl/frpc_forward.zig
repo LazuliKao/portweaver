@@ -7,6 +7,7 @@ const frp_common = @import("frp_common.zig");
 const event_log = @import("../event_log.zig");
 const build_options = @import("build_options");
 const compat = @import("../compat.zig");
+const external_config = @import("external_config.zig");
 
 const ClientHolder = struct {
     client: libfrp.FrpcClient,
@@ -99,6 +100,7 @@ fn flushFrpcClient(holder: *ClientHolder, node_name: []const u8) !void {
 fn getOrCreateClient(
     node_name: []const u8,
     node: types.FrpcNode,
+    contents: ?*const external_config.Contents,
 ) !*ClientHolder {
     clients_lock.lockUncancelable(compat.io());
     defer clients_lock.unlock(compat.io());
@@ -118,7 +120,14 @@ fn getOrCreateClient(
             const log_level_opt: ?[]const u8 = if (node.log_level.len == 0) null else node.log_level;
             break :blk try libfrp.FrpcClient.init(allocator, node.server, node.port, token_opt, log_level_opt, node_name, node.use_encryption, node.use_compression);
         },
-        .external_file => try libfrp.FrpcClient.initFromFile(allocator, node.source.path, node.source.format.toString(), node_name, node.use_encryption, node.use_compression),
+        .external_file => blk: {
+            if (contents) |provided| {
+                if (provided.get(.frpc, node_name)) |entry| {
+                    break :blk try libfrp.FrpcClient.initFromContent(allocator, entry.content, node.source.format.toString(), node_name, node.use_encryption, node.use_compression);
+                }
+            }
+            break :blk try libfrp.FrpcClient.initFromFile(allocator, node.source.path, node.source.format.toString(), node_name, node.use_encryption, node.use_compression);
+        },
         .external_uci => try libfrp.FrpcClient.initFromContent(allocator, node.source.content, node.source.format.toString(), node_name, node.use_encryption, node.use_compression),
     };
     errdefer {
@@ -138,13 +147,16 @@ fn getOrCreateClient(
 }
 
 /// Create configured clients using the allocator established by `initialize`.
-pub fn startConfiguredClients(nodes: *const std.StringHashMap(types.FrpcNode)) !void {
+pub fn startConfiguredClients(
+    nodes: *const std.StringHashMap(types.FrpcNode),
+    contents: ?*const external_config.Contents,
+) !void {
     var it = nodes.iterator();
     while (it.next()) |entry| {
         const node_name = entry.key_ptr.*;
         const node = entry.value_ptr.*;
         if (!node.enabled or node.source.mode == .builtin) continue;
-        _ = try getOrCreateClient(node_name, node);
+        _ = try getOrCreateClient(node_name, node, contents);
     }
     try flushAllClients();
 }
@@ -152,13 +164,14 @@ pub fn startConfiguredClients(nodes: *const std.StringHashMap(types.FrpcNode)) !
 pub fn startConfiguredClientsForNodes(
     nodes: *const std.StringHashMap(types.FrpcNode),
     node_names: *const std.StringHashMap(void),
+    contents: ?*const external_config.Contents,
 ) !void {
     var it = node_names.iterator();
     while (it.next()) |entry| {
         const node_name = entry.key_ptr.*;
         const node = nodes.get(node_name) orelse continue;
         if (!node.enabled or node.source.mode == .builtin) continue;
-        _ = try getOrCreateClient(node_name, node);
+        _ = try getOrCreateClient(node_name, node, contents);
     }
     try flushClients(node_names);
 }
@@ -200,6 +213,7 @@ fn applyFrpcForMapping(
     frpc_nodes: *const std.StringHashMap(types.FrpcNode),
     mapping: types.PortMapping,
     node_names: ?*const std.StringHashMap(void),
+    contents: ?*const external_config.Contents,
 ) !void {
     std.log.debug("[FRPC] applyFrpcForMapping started for project {d}, mapping listen_port={s}, target_port={s}", .{ handle.id + 1, mapping.listen_port, mapping.target_port });
 
@@ -239,7 +253,7 @@ fn applyFrpcForMapping(
             continue;
         }
 
-        const holder = try getOrCreateClient(fwd.node_name, node);
+        const holder = try getOrCreateClient(fwd.node_name, node, contents);
 
         holder.lock.lockUncancelable(compat.io());
         defer holder.lock.unlock(compat.io());
@@ -267,10 +281,11 @@ fn applyFrpcForMapping(
 pub fn startForwarding(
     handle: *const project_status.ProjectHandle,
     frpc_nodes: *const std.StringHashMap(types.FrpcNode),
+    contents: ?*const external_config.Contents,
 ) !void {
     var first_error: ?anyerror = null;
     for (handle.cfg.port_mappings) |mapping| {
-        applyFrpcForMapping(handle, frpc_nodes, mapping, null) catch |err| {
+        applyFrpcForMapping(handle, frpc_nodes, mapping, null, contents) catch |err| {
             std.log.warn("[FRPC] Failed to apply mapping: {any}", .{err});
             if (first_error == null) first_error = err;
         };
@@ -282,10 +297,11 @@ pub fn startForwardingForNodes(
     handle: *const project_status.ProjectHandle,
     frpc_nodes: *const std.StringHashMap(types.FrpcNode),
     node_names: *const std.StringHashMap(void),
+    contents: ?*const external_config.Contents,
 ) !void {
     var first_error: ?anyerror = null;
     for (handle.cfg.port_mappings) |mapping| {
-        applyFrpcForMapping(handle, frpc_nodes, mapping, node_names) catch |err| {
+        applyFrpcForMapping(handle, frpc_nodes, mapping, node_names, contents) catch |err| {
             std.log.warn("[FRPC] Failed to apply filtered mapping: {any}", .{err});
             if (first_error == null) first_error = err;
         };

@@ -27,6 +27,7 @@ test {
     _ = @import("./reload.zig");
     _ = @import("./reload_operations.zig");
     _ = @import("./runtime_controller.zig");
+    _ = @import("./external_config_test.zig");
     _ = @import("./impl/wol.zig");
     _ = @import("./impl/protocol_detector.zig");
     _ = @import("./impl/first_packet_hook.zig");

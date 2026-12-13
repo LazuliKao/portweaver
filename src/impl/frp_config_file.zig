@@ -132,6 +132,17 @@ fn openDirectoryPath(path: []const u8) !std.Io.Dir {
     errdefer if (has_owned_dir) dir.close(compat.io());
 
     var components = std.mem.splitScalar(u8, path, '/');
+    if (builtin.os.tag == .windows and path.len >= 2 and path[1] == ':') {
+        // A drive-qualified root cannot be opened component by component from
+        // the current directory, so start at the drive root instead.
+        const drive_root = [_]u8{ path[0], ':', '/' };
+        dir = try std.Io.Dir.cwd().openDir(compat.io(), &drive_root, .{
+            .follow_symlinks = false,
+            .access_sub_paths = true,
+        });
+        has_owned_dir = true;
+        _ = components.next();
+    }
     while (components.next()) |component| {
         if (component.len == 0) continue;
         if (!isValidComponent(component)) return error.InvalidArgument;

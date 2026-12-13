@@ -6,6 +6,7 @@ const common = @import("app_forward/common.zig");
 const frp_common = @import("frp_common.zig");
 const compat = @import("../compat.zig");
 const build_options = @import("build_options");
+const external_config = @import("external_config.zig");
 
 const ServerHolder = struct {
     server: libfrps.FrpsServer,
@@ -56,6 +57,7 @@ fn getOrCreateServer(
     allocator: std.mem.Allocator,
     node_name: []const u8,
     node: types.FrpsNode,
+    contents: ?*const external_config.Contents,
 ) !*ServerHolder {
     servers_lock.lockUncancelable(compat.io());
     var map = try getServerMap(allocator);
@@ -88,7 +90,14 @@ fn getOrCreateServer(
             };
             break :blk try libfrps.FrpsServer.init(allocator, config, node_name);
         },
-        .external_file => try libfrps.FrpsServer.initFromFile(allocator, node.source.path, node.source.format.toString(), node_name),
+        .external_file => blk: {
+            if (contents) |provided| {
+                if (provided.get(.frps, node_name)) |entry| {
+                    break :blk try libfrps.FrpsServer.initFromContent(allocator, entry.content, node.source.format.toString(), node_name);
+                }
+            }
+            break :blk try libfrps.FrpsServer.initFromFile(allocator, node.source.path, node.source.format.toString(), node_name);
+        },
         .external_uci => try libfrps.FrpsServer.initFromContent(allocator, node.source.content, node.source.format.toString(), node_name),
     };
     errdefer {
@@ -123,6 +132,7 @@ pub fn startServer(
     allocator: std.mem.Allocator,
     node_name: []const u8,
     node: types.FrpsNode,
+    contents: ?*const external_config.Contents,
 ) !void {
     std.log.info("[FRPS] Loading configuration for server {s}...", .{node_name});
     std.log.debug("[FRPS] Server config - bind_port: {any}, max_pool_count: {any}, tcp_mux: {any}", .{
@@ -131,7 +141,7 @@ pub fn startServer(
         node.tcp_mux,
     });
 
-    const holder = try getOrCreateServer(allocator, node_name, node);
+    const holder = try getOrCreateServer(allocator, node_name, node, contents);
 
     holder.lock.lockUncancelable(compat.io());
     defer holder.lock.unlock(compat.io());
@@ -139,13 +149,17 @@ pub fn startServer(
     try startFrpsServer(holder, node_name);
 }
 
-pub fn startConfiguredServers(allocator: std.mem.Allocator, nodes: *const std.StringHashMap(types.FrpsNode)) !void {
+pub fn startConfiguredServers(
+    allocator: std.mem.Allocator,
+    nodes: *const std.StringHashMap(types.FrpsNode),
+    contents: ?*const external_config.Contents,
+) !void {
     var it = nodes.iterator();
     while (it.next()) |entry| {
         const node_name = entry.key_ptr.*;
         const node = entry.value_ptr.*;
         if (!node.enabled) continue;
-        startServer(allocator, node_name, node) catch |err| {
+        startServer(allocator, node_name, node, contents) catch |err| {
             std.log.warn("Failed to start FRPS server {s}: {any}", .{ node_name, err });
         };
     }
@@ -247,9 +261,14 @@ pub fn removeServer(node_name: []const u8) bool {
 }
 
 /// Remove the existing server instance (if any), then start a fresh one.
-pub fn restartServer(allocator: std.mem.Allocator, node_name: []const u8, node: types.FrpsNode) !void {
+pub fn restartServer(
+    allocator: std.mem.Allocator,
+    node_name: []const u8,
+    node: types.FrpsNode,
+    contents: ?*const external_config.Contents,
+) !void {
     _ = removeServer(node_name);
-    try startServer(allocator, node_name, node);
+    try startServer(allocator, node_name, node, contents);
 }
 
 /// FRPS server status

@@ -1,5 +1,9 @@
 const std = @import("std");
 
+/// Patched Go toolchain release (LazuliKao/build-golang) used for musl cgo builds.
+const musl_go_version = "1.26.12";
+const musl_go_goargs_fix = "argslice = []string{\"\"}";
+
 /// Resolve source-owned paths only; generated paths must stay lazy until make.
 fn sourcePath(b: *std.Build, path: std.Build.LazyPath) []const u8 {
     return switch (path) {
@@ -300,6 +304,13 @@ fn createWrapperScript(
     return wrapper_path;
 }
 fn detectCustomGoBin(b: *std.Build, host_os: std.Target.Os.Tag, go_root_path: []const u8) ?[]const u8 {
+    const go_bin = findGoBin(b, host_os, go_root_path) orelse return null;
+    const go_root = goRootFromBin(go_bin);
+    if (!versionMarkerMatches(b, go_root)) return null;
+    return go_bin;
+}
+
+fn findGoBin(b: *std.Build, host_os: std.Target.Os.Tag, go_root_path: []const u8) ?[]const u8 {
     const default_go_bin = if (host_os == .windows)
         b.pathJoin(&.{ go_root_path, "bin", "go.exe" })
     else
@@ -319,6 +330,18 @@ fn detectCustomGoBin(b: *std.Build, host_os: std.Target.Os.Tag, go_root_path: []
     }
 
     return null;
+}
+
+fn goRootFromBin(go_bin: []const u8) []const u8 {
+    const bin_dir = std.fs.path.dirname(go_bin) orelse @panic("Invalid go executable path");
+    return std.fs.path.dirname(bin_dir) orelse @panic("Invalid go bin directory path");
+}
+
+fn versionMarkerMatches(b: *std.Build, go_root_path: []const u8) bool {
+    const marker_path = b.pathJoin(&.{ go_root_path, ".portweaver-go-version" });
+    const marker = std.Io.Dir.cwd().readFileAlloc(b.graph.io, marker_path, b.allocator, .limited(64)) catch return false;
+    defer b.allocator.free(marker);
+    return std.mem.eql(u8, std.mem.trim(u8, marker, " \t\r\n"), musl_go_version);
 }
 
 fn pathExists(b: *std.Build, path: []const u8) bool {
@@ -428,7 +451,7 @@ fn ensureMuslGoToolchain(b: *std.Build) ?[]const u8 {
 
     {
         // Need to download Go toolchain synchronously at config time
-        std.debug.print("Downloading patched Go 1.25.7 for musl builds...\n", .{});
+        std.debug.print("Downloading patched Go {s} for musl builds...\n", .{musl_go_version});
         std.Io.Dir.cwd().deleteTree(b.graph.io, go_root_path) catch |err| {
             std.debug.print("Warning: failed to clean incomplete Go toolchain cache: {}\n", .{err});
         };
@@ -437,8 +460,8 @@ fn ensureMuslGoToolchain(b: *std.Build) ?[]const u8 {
 
         // Determine download URL based on host OS
         const go_url = switch (host_os) {
-            .linux => "https://github.com/LazuliKao/build-golang/releases/download/go1.25.7/go1.25.7.linux-amd64.tar.gz",
-            .windows => "https://github.com/LazuliKao/build-golang/releases/download/go1.25.7/go1.25.7.windows-amd64.zip",
+            .linux => b.fmt("https://github.com/LazuliKao/build-golang/releases/download/go{s}/go{s}.linux-amd64.tar.gz", .{ musl_go_version, musl_go_version }),
+            .windows => b.fmt("https://github.com/LazuliKao/build-golang/releases/download/go{s}/go{s}.windows-amd64.zip", .{ musl_go_version, musl_go_version }),
             else => return null,
         };
 
@@ -481,10 +504,58 @@ fn ensureMuslGoToolchain(b: *std.Build) ?[]const u8 {
         // Remove tarball
         std.Io.Dir.cwd().deleteFile(b.graph.io, temp_tarball_path) catch {};
 
-        const extracted_go_bin = detectCustomGoBin(b, host_os, go_root_path) orelse
+        const extracted_go_bin = findGoBin(b, host_os, go_root_path) orelse
             @panic("Downloaded Go toolchain but go binary was not found");
+        prepareMuslGoToolchain(b, goRootFromBin(extracted_go_bin));
         return extracted_go_bin;
     }
+}
+
+/// The release ships the PR 75048 goargs fix, but not the zig-on-Windows
+/// workaround for preprocessing the arm64 cgo assembly. Verify the former and
+/// install the latter so a fresh cache produces a working musl toolchain.
+fn prepareMuslGoToolchain(b: *std.Build, go_root_path: []const u8) void {
+    const io = b.graph.io;
+
+    const compat_src = "src/impl/golibs/tools/gcc_arm64_zig_compat.c";
+    const compat = std.Io.Dir.cwd().readFileAlloc(io, compat_src, b.allocator, .limited(64 * 1024)) catch |err| {
+        std.debug.print("Failed to read {s}: {}\n", .{ compat_src, err });
+        @panic("Missing gcc_arm64 zig compatibility source");
+    };
+    defer b.allocator.free(compat);
+
+    const cgo_dir = b.pathJoin(&.{ go_root_path, "src", "runtime", "cgo" });
+    std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = b.pathJoin(&.{ cgo_dir, "gcc_arm64.c" }),
+        .data = compat,
+    }) catch |err| {
+        std.debug.print("Failed to install gcc_arm64.c: {}\n", .{err});
+        @panic("Failed to install gcc_arm64 zig compatibility source");
+    };
+    std.Io.Dir.cwd().deleteFile(io, b.pathJoin(&.{ cgo_dir, "gcc_arm64.S" })) catch |err| {
+        if (err != error.FileNotFound) {
+            std.debug.print("Failed to remove gcc_arm64.S: {}\n", .{err});
+            @panic("Failed to remove gcc_arm64.S");
+        }
+    };
+
+    const runtime1_path = b.pathJoin(&.{ go_root_path, "src", "runtime", "runtime1.go" });
+    const runtime1 = std.Io.Dir.cwd().readFileAlloc(io, runtime1_path, b.allocator, .limited(1024 * 1024)) catch |err| {
+        std.debug.print("Failed to read {s}: {}\n", .{ runtime1_path, err });
+        @panic("Downloaded Go toolchain is incomplete");
+    };
+    defer b.allocator.free(runtime1);
+    if (std.mem.indexOf(u8, runtime1, musl_go_goargs_fix) == null) {
+        @panic("Go toolchain lacks the PR 75048 pflag-compatible goargs fix");
+    }
+
+    std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = b.pathJoin(&.{ go_root_path, ".portweaver-go-version" }),
+        .data = musl_go_version,
+    }) catch |err| {
+        std.debug.print("Failed to write Go version marker: {}\n", .{err});
+        @panic("Failed to write Go toolchain version marker");
+    };
 }
 
 const upx_version = "5.1.1";

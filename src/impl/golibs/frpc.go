@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -111,6 +112,10 @@ func parseClientConfig(content []byte, format string) (*v1.ClientCommonConfig, [
 	if err := cfg.ClientCommonConfig.Complete(); err != nil {
 		return nil, nil, nil, err
 	}
+	// PortWeaver owns the client lifecycle: a single failed login during a
+	// reload must not leave the tunnel permanently dead while its server starts.
+	loginFailExit := false
+	cfg.LoginFailExit = &loginFailExit
 
 	proxies := make([]v1.ProxyConfigurer, 0, len(cfg.Proxies))
 	for _, proxyCfg := range cfg.Proxies {
@@ -146,7 +151,7 @@ func (l *clientRingBufferLogger) Write(p []byte) (n int, err error) {
 
 //export FrpcInit
 func FrpcInit() {
-	fmt.Println("FRP client library initialized.")
+	fmt.Fprintln(os.Stderr, "FRP client library initialized.")
 }
 
 //export FrpcCreateClient
@@ -186,6 +191,12 @@ func FrpcCreateClient(
 	if clientName != nil {
 		name = C.GoString(clientName)
 	}
+	// Without Complete() the transport defaults stay unset, so a built-in client
+	// cannot talk to a peer created from a configuration file.
+	if err := cfg.Complete(); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to complete FRPC configuration: %v\n", err)
+		return -1
+	}
 	return createClient(&cfg, nil, nil, name, useEncryption != 0, useCompression != 0)
 }
 
@@ -196,12 +207,12 @@ func FrpcCreateClientFromFile(path *C.char, format *C.char, name *C.char) C.int 
 	}
 	content, err := frpconfig.LoadFileContentWithTemplate(C.GoString(path), frpconfig.GetValues())
 	if err != nil {
-		fmt.Printf("Failed to load FRPC configuration file: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to load FRPC configuration file: %v\n", err)
 		return -1
 	}
 	cfg, proxies, visitors, err := parseClientConfig(content, C.GoString(format))
 	if err != nil {
-		fmt.Printf("Failed to parse FRPC configuration file: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to parse FRPC configuration file: %v\n", err)
 		return -1
 	}
 	clientName := ""
@@ -218,12 +229,12 @@ func FrpcCreateClientFromContent(content *C.char, format *C.char, name *C.char) 
 	}
 	rendered, err := frpconfig.RenderWithTemplate([]byte(C.GoString(content)), frpconfig.GetValues())
 	if err != nil {
-		fmt.Printf("Failed to render FRPC configuration content: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to render FRPC configuration content: %v\n", err)
 		return -1
 	}
 	cfg, proxies, visitors, err := parseClientConfig(rendered, C.GoString(format))
 	if err != nil {
-		fmt.Printf("Failed to parse FRPC configuration content: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to parse FRPC configuration content: %v\n", err)
 		return -1
 	}
 	clientName := ""
@@ -272,7 +283,7 @@ func FrpcAddTcpProxy(
 	name := C.GoString(proxyName)
 	for _, existing := range wrapper.proxies {
 		if existing.GetBaseConfig().Name == name {
-			fmt.Printf("FRPC proxy name %q already exists\n", name)
+			fmt.Fprintf(os.Stderr, "FRPC proxy name %q already exists\n", name)
 			return -3
 		}
 	}
@@ -321,7 +332,7 @@ func FrpcAddUdpProxy(
 	name := C.GoString(proxyName)
 	for _, existing := range wrapper.proxies {
 		if existing.GetBaseConfig().Name == name {
-			fmt.Printf("FRPC proxy name %q already exists\n", name)
+			fmt.Fprintf(os.Stderr, "FRPC proxy name %q already exists\n", name)
 			return -3
 		}
 	}
@@ -365,14 +376,14 @@ func FrpcFlushClient(clientID C.int) C.int {
 		return -1
 	}
 	if err := replaceClientConfigSource(wrapper); err != nil {
-		fmt.Printf("Failed to refresh frp client config source: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to refresh frp client config source: %v\n", err)
 		return -3
 	}
 	if wrapper.service == nil {
 		return -2
 	}
 	if err := wrapper.service.UpdateAllConfigurer(wrapper.proxies, wrapper.visitors); err != nil {
-		fmt.Printf("Failed to update frp client configurers: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to update frp client configurers: %v\n", err)
 		return -4
 	}
 	return 0
@@ -443,7 +454,7 @@ func FrpcStartClient(clientID C.int) C.int {
 		wrapper.logMutex.Unlock()
 	}
 	if err := replaceClientConfigSource(wrapper); err != nil {
-		fmt.Printf("Failed to prepare frp client config source: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to prepare frp client config source: %v\n", err)
 		return -2
 	}
 
@@ -452,7 +463,7 @@ func FrpcStartClient(clientID C.int) C.int {
 		ConfigSourceAggregator: wrapper.aggregator,
 	})
 	if err != nil {
-		fmt.Printf("Failed to create frp service: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to create frp service: %v\n", err)
 		return -2
 	}
 
@@ -470,7 +481,7 @@ func FrpcStartClient(clientID C.int) C.int {
 		if err != nil && err != context.Canceled {
 			wrapper.status = "error"
 			wrapper.lastError = err.Error()
-			fmt.Printf("FRP client error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "FRP client error: %v\n", err)
 		} else if err == context.Canceled {
 			wrapper.status = "stopped"
 		}
