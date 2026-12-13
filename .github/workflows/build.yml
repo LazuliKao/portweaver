@@ -48,7 +48,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25.7'
+          go-version: '1.26.12'
           cache-dependency-path: "**/go.sum"
 
       - name: Run tests
@@ -168,21 +168,21 @@ jobs:
       - uses: actions/setup-go@v7
         # if: ${{ !matrix.custom_golang }}
         with:
-          go-version: '1.25.7'
+          go-version: '1.26.12'
           cache-dependency-path: "**/go.sum"
 
       # - name: Setup Go (Linux)
       #   if: runner.os == 'Linux' && matrix.custom_golang
       #   run: |
-      #     wget -q https://github.com/LazuliKao/build-golang/releases/download/go1.25.7/go1.25.7.linux-amd64.tar.gz
-      #     tar -xzf go1.25.7.linux-amd64.tar.gz
+      #     wget -q https://github.com/LazuliKao/build-golang/releases/download/go1.26.12/go1.26.12.linux-amd64.tar.gz
+      #     tar -xzf go1.26.12.linux-amd64.tar.gz
       #     echo "GOROOT=$PWD/go" >> $GITHUB_ENV
       #     echo "$PWD/go/bin" >> $GITHUB_PATH
 
       # - name: Setup Go (Windows)
       #   if: runner.os == 'Windows' && matrix.custom_golang
       #   run: |
-      #     Invoke-WebRequest -Uri https://github.com/LazuliKao/build-golang/releases/download/go1.25.7/go1.25.7.windows-amd64.zip -OutFile go.zip
+      #     Invoke-WebRequest -Uri https://github.com/LazuliKao/build-golang/releases/download/go1.26.12/go1.26.12.windows-amd64.zip -OutFile go.zip
       #     Expand-Archive -Path go.zip -DestinationPath .
       #     echo "GOROOT=$PWD\go" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       #     echo "$PWD\go\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
