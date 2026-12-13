@@ -52,15 +52,17 @@ fn applyLinkOptimizationCmd(_: *std.Build, optimize: std.lang.Optimize) []const 
         return "-Wl,--gc-sections";
     }
 }
-/// Go runs its own compiler driver with CGO_CFLAGS, so the `--sysroot` given to
-/// `zig build` is never forwarded to cgo. On macOS, inject the SDK path so
-/// SDK-only headers such as <mach/mach_vm.h> resolve when cross-compiling the
-/// Go libraries.
+/// Go runs its own compiler driver with CGO_CFLAGS, so the SDK chosen for
+/// `zig build` is never forwarded to cgo. `zig cc` also compiles with
+/// `-nostdsysteminc`, which makes `-isysroot` ineffective for header lookup, so
+/// point cgo at the SDK's include directory directly. Without this, SDK-only
+/// headers such as <mach/mach_vm.h> cannot be found when building the Go
+/// libraries on macOS.
 fn macosSdkCflags(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
     if (target.result.os.tag != .macos) return "";
     const sdkroot = b.graph.environ_map.get("SDKROOT") orelse return "";
     if (sdkroot.len == 0) return "";
-    return b.fmt("-isysroot {s} ", .{sdkroot});
+    return b.fmt("-isystem {s}/usr/include ", .{sdkroot});
 }
 fn addLibuv(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.Compile {
     // MIPS targets use -mabicalls by default (required by the N32/N64 ABI),
@@ -926,7 +928,7 @@ fn addGoLibrary(
         const sdk_cflags = macosSdkCflags(b, target);
         go_cmd.setEnvironmentVariable("CGO_CFLAGS", b.fmt("{s}-static {s}", .{ sdk_cflags, applyCOptimizationCmd(b, optimize) }));
         go_cmd.setEnvironmentVariable("CGO_CXXFLAGS", b.fmt("{s}-static {s}", .{ sdk_cflags, applyCOptimizationCmd(b, optimize) }));
-        go_cmd.setEnvironmentVariable("CGO_LDFLAGS", b.fmt("{s}-static {s}", .{ sdk_cflags, applyLinkOptimizationCmd(b, optimize) }));
+        go_cmd.setEnvironmentVariable("CGO_LDFLAGS", b.fmt("-static {s}", .{applyLinkOptimizationCmd(b, optimize)}));
     }
     return &go_cmd.step;
 }
