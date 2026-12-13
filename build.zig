@@ -511,33 +511,10 @@ fn ensureMuslGoToolchain(b: *std.Build) ?[]const u8 {
     }
 }
 
-/// The release ships the PR 75048 goargs fix, but not the zig-on-Windows
-/// workaround for preprocessing the arm64 cgo assembly. Verify the former and
-/// install the latter so a fresh cache produces a working musl toolchain.
+/// Verify that the downloaded toolchain really contains the PR 75048 goargs
+/// fix and stamp the cache so a stale toolchain is re-downloaded on upgrades.
 fn prepareMuslGoToolchain(b: *std.Build, go_root_path: []const u8) void {
     const io = b.graph.io;
-
-    const compat_src = "src/impl/golibs/tools/gcc_arm64_zig_compat.c";
-    const compat = std.Io.Dir.cwd().readFileAlloc(io, compat_src, b.allocator, .limited(64 * 1024)) catch |err| {
-        std.debug.print("Failed to read {s}: {}\n", .{ compat_src, err });
-        @panic("Missing gcc_arm64 zig compatibility source");
-    };
-    defer b.allocator.free(compat);
-
-    const cgo_dir = b.pathJoin(&.{ go_root_path, "src", "runtime", "cgo" });
-    std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = b.pathJoin(&.{ cgo_dir, "gcc_arm64.c" }),
-        .data = compat,
-    }) catch |err| {
-        std.debug.print("Failed to install gcc_arm64.c: {}\n", .{err});
-        @panic("Failed to install gcc_arm64 zig compatibility source");
-    };
-    std.Io.Dir.cwd().deleteFile(io, b.pathJoin(&.{ cgo_dir, "gcc_arm64.S" })) catch |err| {
-        if (err != error.FileNotFound) {
-            std.debug.print("Failed to remove gcc_arm64.S: {}\n", .{err});
-            @panic("Failed to remove gcc_arm64.S");
-        }
-    };
 
     const runtime1_path = b.pathJoin(&.{ go_root_path, "src", "runtime", "runtime1.go" });
     const runtime1 = std.Io.Dir.cwd().readFileAlloc(io, runtime1_path, b.allocator, .limited(1024 * 1024)) catch |err| {
