@@ -104,6 +104,38 @@ jobs:
             name: portweaver-linux-arm-musl
             # custom_golang: true
 
+          # Linux arm Cortex variants (OpenWrt cortex-a5/a7/a8/a9/a15 matrix)
+          - target: arm-linux-musleabihf
+            os: ubuntu-latest
+            name: portweaver-linux-armv7-cortex-a5-musl
+            cpu: cortex_a5
+          - target: arm-linux-musleabihf
+            os: ubuntu-latest
+            name: portweaver-linux-armv7-cortex-a7-musl
+            cpu: cortex_a7
+          - target: arm-linux-musleabihf
+            os: ubuntu-latest
+            name: portweaver-linux-armv7-cortex-a8-musl
+            cpu: cortex_a8
+          - target: arm-linux-musleabihf
+            os: ubuntu-latest
+            name: portweaver-linux-armv7-cortex-a9-musl
+            cpu: cortex_a9
+          - target: arm-linux-musleabihf
+            os: ubuntu-latest
+            name: portweaver-linux-armv7-cortex-a15-musl
+            cpu: cortex_a15
+
+          # Linux mips/mipsel (OpenWrt lite matrix; Go c-archive unsupported here)
+          - target: mips-linux-musleabi
+            os: ubuntu-latest
+            name: portweaver-linux-mips-musl
+            lite: true
+          - target: mipsel-linux-musleabi
+            os: ubuntu-latest
+            name: portweaver-linux-mipsel-musl
+            lite: true
+
           # Linux i386 (32-bit x86)
           - target: x86-linux-gnu
             os: ubuntu-latest
@@ -211,9 +243,17 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          ZIG_FLAGS="-Doptimize=small -Duci=false -Dubus=false -Dfrpc=true -Dfrps=true -Dddns=true -Dnftables=true -Dwol=true"
+          ZIG_FLAGS="-Doptimize=small -Duci=false -Dubus=false -Dnftables=true -Dwol=true"
+          if [ "${{ matrix.lite }}" = "true" ]; then
+            ZIG_FLAGS="$ZIG_FLAGS -Dfrpc=false -Dfrps=false -Dddns=false"
+          else
+            ZIG_FLAGS="$ZIG_FLAGS -Dfrpc=true -Dfrps=true -Dddns=true"
+          fi
           if [ -n "${{ matrix.cpu }}" ]; then
             ZIG_FLAGS="$ZIG_FLAGS -Dcpu=${{ matrix.cpu }}"
+          fi
+          if [ -n "${{ matrix.extra_flags }}" ]; then
+            ZIG_FLAGS="$ZIG_FLAGS ${{ matrix.extra_flags }}"
           fi
           if [ "${{ runner.os }}" == "macOS" ]; then
             ZIG_FLAGS="$ZIG_FLAGS --sysroot $SDKROOT"

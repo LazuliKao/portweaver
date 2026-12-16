@@ -25,7 +25,7 @@ pub const Store = struct {
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
         const sequence = try std.math.add(u64, self.sequence, 1);
-        const slot = &self.slots[(sequence - 1) % self.slots.len];
+        const slot = &self.slots[@intCast((sequence - 1) % self.slots.len)];
         switch (slot.result.status) {
             .pending, .applying => return error.QueueFull,
             else => {},
@@ -45,7 +45,7 @@ pub const Store = struct {
         if (epoch != self.epoch or sequence == 0) return unknown;
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
-        const slot = self.slots[(sequence - 1) % self.slots.len];
+        const slot = self.slots[@intCast((sequence - 1) % self.slots.len)];
         return if (slot.sequence == sequence) slot.result else unknown;
     }
 
@@ -90,4 +90,13 @@ test "reload operations split concurrent requests, retain terminal results and b
     var restarted: Store = .{ .epoch = 43 };
     _ = try restarted.enqueue();
     try std.testing.expectEqual(.unknown, restarted.lookup(&first).status);
+}
+
+test "reload operations handle sequences above 32-bit range" {
+    var store: Store = .{ .epoch = 42, .sequence = std.math.maxInt(u32) };
+    const id = try store.enqueue();
+    try std.testing.expectEqual(.pending, store.lookup(&id).status);
+    try std.testing.expect(store.begin());
+    store.finish(.{ .status = .applied });
+    try std.testing.expectEqual(.applied, store.lookup(&id).status);
 }
