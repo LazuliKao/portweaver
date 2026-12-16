@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const build_options = @import("build_options");
 const compat = @import("compat.zig");
@@ -251,6 +252,34 @@ const EchoServer = struct {
 
     fn shutdown(self: *EchoServer) void {
         self.stop.store(true, .release);
+        if (builtin.os.tag == .macos) {
+            // Go's runtime can interrupt connect with a signal. On macOS the
+            // retry may report EISCONN after the connection already succeeded;
+            // Zig 0.17.1's Threaded IO treats that result as a panic.
+            const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+            if (fd >= 0) {
+                defer _ = std.c.close(fd);
+                const address: std.c.sockaddr.in = .{
+                    .port = std.mem.nativeToBig(u16, self.port),
+                    .addr = std.mem.nativeToBig(u32, 0x7f000001),
+                };
+                while (true) {
+                    const rc = std.c.connect(fd, @ptrCast(&address), @sizeOf(@TypeOf(address)));
+                    switch (std.posix.errno(rc)) {
+                        .SUCCESS, .ISCONN => break,
+                        .INTR => continue,
+                        else => |err| {
+                            std.log.warn("Failed to wake echo server: {t}", .{err});
+                            break;
+                        },
+                    }
+                }
+            } else {
+                std.log.warn("Failed to create echo server wake socket", .{});
+            }
+            if (self.thread) |thread| thread.join();
+            return;
+        }
         const io = compat.io();
         if (std.Io.net.IpAddress.parseIp4("127.0.0.1", self.port)) |address| {
             if (address.connect(io, .{ .mode = .stream, .protocol = .tcp })) |stream| {
