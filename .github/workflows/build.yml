@@ -49,7 +49,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.5'
+          go-version: '1.26.12'
           cache-dependency-path: "**/go.sum"
 
       - uses: actions/setup-node@v4
