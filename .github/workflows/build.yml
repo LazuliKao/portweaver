@@ -11,6 +11,7 @@ on:
     paths:
       - '**'
       - '.github/workflows/build.yml'
+  # Allow manual runs and push validation on the dashboard fix branch.
   workflow_dispatch:
 
 jobs:
