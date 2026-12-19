@@ -2,12 +2,12 @@ name: Build Backend
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "fix/frps-dashboard-embedded-assets" ]
     paths:
       - '**'
       - '.github/workflows/build.yml'
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "fix/frps-dashboard-embedded-assets" ]
     paths:
       - '**'
       - '.github/workflows/build.yml'
