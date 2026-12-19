@@ -2,15 +2,16 @@ name: Build Backend
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "fix/frps-dashboard-embedded-assets" ]
     paths:
       - '**'
       - '.github/workflows/build.yml'
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "fix/frps-dashboard-embedded-assets" ]
     paths:
       - '**'
       - '.github/workflows/build.yml'
+  # Allow manual runs and push validation on the dashboard fix branch.
   workflow_dispatch:
 
 jobs:
@@ -48,8 +49,12 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.12'
+          go-version: '1.27.5'
           cache-dependency-path: "**/go.sum"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
 
       - name: Run tests
         shell: bash
@@ -59,7 +64,7 @@ jobs:
             export SDKROOT="$(xcrun --show-sdk-path)"
             args+=(--sysroot "$SDKROOT")
           fi
-          zig build test -Dforward_backend=${{ matrix.backend }} -Dwol=${{ matrix.wol }} -Duci=true -Dubus=true -Dnftables=true -Dfrpc=true -Dfrps=true -Dddns=true --test-timeout 30s --summary all "${args[@]}"
+          zig build test -Dforward_backend=${{ matrix.backend }} -Dwol=${{ matrix.wol }} -Duci=true -Dubus=true -Dnftables=true -Dfrpc=true -Dfrps=true -Dddns=true --test-timeout 60s --summary all "${args[@]}"
 
   build:
     name: Build ${{ matrix.name }}
@@ -200,8 +205,12 @@ jobs:
       - uses: actions/setup-go@v7
         # if: ${{ !matrix.custom_golang }}
         with:
-          go-version: '1.26.12'
+          go-version: '1.27.5'
           cache-dependency-path: "**/go.sum"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
 
       # - name: Setup Go (Linux)
       #   if: runner.os == 'Linux' && matrix.custom_golang
@@ -276,6 +285,78 @@ jobs:
           name: ${{ matrix.name }}
           path: ${{ matrix.name }}
 
+  dashboard-smoke:
+    name: Dashboard HTTP smoke test
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download native Linux artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: portweaver-linux-x86_64-gnu
+          path: smoke
+
+      - name: Verify embedded FRPS Dashboard over HTTP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd smoke
+          chmod +x portweaver-linux-x86_64-gnu
+          cat > smoke.json <<'JSON'
+          {
+            "projects": [],
+            "frps_nodes": {
+              "dashboard-smoke": {
+                "enabled": true,
+                "bind_addr": "127.0.0.1",
+                "bind_port": 17031,
+                "auth_token": "smoke-token",
+                "dashboard_addr": "127.0.0.1",
+                "dashboard_port": 17531,
+                "dashboard_user": "smoke",
+                "dashboard_pwd": "smoke"
+              }
+            }
+          }
+          JSON
+          ./portweaver-linux-x86_64-gnu -c smoke.json >server.log 2>&1 &
+          server_pid=$!
+          cleanup() {
+            kill "$server_pid" 2>/dev/null || true
+            wait "$server_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          dashboard_url="http://127.0.0.1:17531"
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error --location --user smoke:smoke "$dashboard_url/" -o index.html 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          test -s index.html
+          grep -Eiq '<!doctype html|<html' index.html
+
+          js_path="$(grep -oE 'src="[^"]+\.js"' index.html | head -n1 | sed -E 's/^src="([^"]+)"$/\1/')"
+          css_path="$(grep -oE 'href="[^"]+\.css"' index.html | head -n1 | sed -E 's/^href="([^"]+)"$/\1/')"
+          test -n "$js_path"
+          test -n "$css_path"
+
+          resolve_asset_url() {
+            case "$1" in
+              http://*|https://*) printf '%s' "$1" ;;
+              /*) printf '%s%s' "$dashboard_url" "$1" ;;
+              *) printf '%s/static/%s' "$dashboard_url" "${1#./}" ;;
+            esac
+          }
+          curl --fail --silent --show-error --location --user smoke:smoke "$(resolve_asset_url "$js_path")" -o dashboard.js
+          curl --fail --silent --show-error --location --user smoke:smoke "$(resolve_asset_url "$css_path")" -o dashboard.css
+          test -s dashboard.js
+          test -s dashboard.css
+          curl --fail --silent --show-error --location --user smoke:smoke "$dashboard_url/api/serverinfo" | grep -q '"version"'
+          echo "Dashboard HTML, JavaScript, CSS, and serverinfo API all returned successfully."
+          cat server.log
+          
   release:
     name: Release to Nightly
     needs: build

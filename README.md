@@ -75,6 +75,8 @@ For a complete configuration example, see [docs/example_config.json](docs/exampl
 
 ## Building
 
+When building with `-Dfrps=true`, Node.js 24 and npm are also required to generate the embedded FRPS Dashboard assets.
+
 Requires Zig 0.17.0 or newer. Zig 0.17 uses the optimization names `debug`, `safe`, `fast`, and `small`.
 
 ### Standard Build

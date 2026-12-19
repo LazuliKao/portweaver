@@ -55,7 +55,7 @@ alidns, aliesa, tencentcloud, trafficroute, dnspod, dnsla, desec, cloudflare, hu
 
 ## 编译
 
-需要 Zig 0.17.0 或更新版本。Zig 0.17 的优化模式名称为 `debug`、`safe`、`fast` 和 `small`。
+需要 Zig 0.17.0 或更新版本。Zig 0.17 的优化模式名称为 `debug`、`safe`、`fast` 和 `small`。启用 `-Dfrps=true` 时，还需要 Node.js 24 和 npm，用于构建并嵌入 FRPS Dashboard 前端。
 
 ### 基础构建
 

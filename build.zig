@@ -668,6 +668,7 @@ fn addGoLibrary(
     optimize: std.lang.Optimize,
     output_path: []const u8, // Full output path including directory and filename
     tags: ?[]const u8,
+    prepare_frps_web: bool,
 ) *std.Build.Step {
     const os_tag = target.result.os.tag;
     const arch_tag = target.result.cpu.arch;
@@ -765,6 +766,37 @@ fn addGoLibrary(
     }
 
     const go_cmd = b.addSystemCommand(go_args.items);
+
+    // FRPS embeds its dashboard from the FRP module's generated web/frps/dist.
+    // Build that UI before compiling the c-archive so the assets package can
+    // register a non-empty embedded filesystem.
+    if (prepare_frps_web) {
+        const prepare_web_cmd = b.addSystemCommand(&.{ go_exe, "run", "./tools/build_frps_web.go" });
+        prepare_web_cmd.setCwd(b.path("src/impl/golibs"));
+        prepare_web_cmd.setEnvironmentVariable("GO111MODULE", "on");
+        prepare_web_cmd.setEnvironmentVariable("CGO_ENABLED", "0");
+        const frps_web_work_dir = toolCachePath(b, &.{"frps-web"});
+        prepare_web_cmd.setEnvironmentVariable("PORTWEAVER_GO", go_exe);
+        prepare_web_cmd.setEnvironmentVariable("PORTWEAVER_FRPS_WEB_WORKDIR", frps_web_work_dir);
+        prepare_web_cmd.setEnvironmentVariable("GOWORK", "off");
+        go_cmd.setEnvironmentVariable("GOWORK", b.pathJoin(&.{ frps_web_work_dir, "go.work" }));
+        if (use_custom_go) {
+            const go_exe_path = custom_go_path orelse @panic("custom_go_path is null in use_custom_go branch");
+            const go_bin_dir = std.fs.path.dirname(go_exe_path) orelse @panic("Invalid Go executable path");
+            const go_root_path = std.fs.path.dirname(go_bin_dir) orelse @panic("Invalid Go bin directory path");
+            prepare_web_cmd.setEnvironmentVariable("GOENV", "off");
+            prepare_web_cmd.setEnvironmentVariable("GOROOT", go_root_path);
+            prepare_web_cmd.setEnvironmentVariable("GOMODCACHE", toolCachePath(b, &.{ "go", "modcache" }));
+            prepare_web_cmd.setEnvironmentVariable("GOPATH", toolCachePath(b, &.{"go"}));
+            prepare_web_cmd.setEnvironmentVariable("GOPROXY", b.graph.environ_map.get("GOPROXY") orelse "https://proxy.golang.org,direct");
+            prepare_web_cmd.setEnvironmentVariable("GOSUMDB", b.graph.environ_map.get("GOSUMDB") orelse "sum.golang.org");
+        } else {
+            if (b.graph.environ_map.get("GOROOT")) |goroot| prepare_web_cmd.setEnvironmentVariable("GOROOT", goroot);
+            if (b.graph.environ_map.get("GOPATH")) |gopath| prepare_web_cmd.setEnvironmentVariable("GOPATH", gopath);
+            if (b.graph.environ_map.get("GOMODCACHE")) |gomodcache| prepare_web_cmd.setEnvironmentVariable("GOMODCACHE", gomodcache);
+        }
+        go_cmd.step.dependOn(&prepare_web_cmd.step);
+    }
 
     // Go source files are always in src/impl/golibs
     go_cmd.setCwd(b.path("src/impl/golibs"));
@@ -1091,7 +1123,9 @@ fn addCombinedGoLib(
     // Build tag lists dynamically based on feature flags
     var tag_parts: std.ArrayList([]const u8) = .empty;
     defer tag_parts.deinit(b.allocator);
-    tag_parts.append(b.allocator, "noweb") catch @panic("OOM");
+    if (!frps) {
+        tag_parts.append(b.allocator, "noweb") catch @panic("OOM");
+    }
     if (frpc) {
         tag_parts.append(b.allocator, "libfrpc") catch @panic("OOM");
     }
@@ -1117,7 +1151,7 @@ fn addCombinedGoLib(
     // Ensure output directory exists (at build script parse time)
     std.Io.Dir.cwd().createDirPath(b.graph.io, arch_dir) catch {};
 
-    const go_step = addGoLibrary(b, target, optimize, output_path, tags);
+    const go_step = addGoLibrary(b, target, optimize, output_path, tags, frps);
     // Go's Windows ARM64 archive index is not understood by lld-link. Rebuild
     // it after Go finishes rather than enumerating not-yet-generated objects.
     const link_step = if (target.result.os.tag == .windows and target.result.cpu.arch == .aarch64) blk: {

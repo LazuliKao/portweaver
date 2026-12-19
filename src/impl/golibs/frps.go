@@ -39,6 +39,7 @@ import (
 	"github.com/fatedier/frp/pkg/policy/security"
 	"github.com/fatedier/frp/pkg/util/version"
 	"github.com/fatedier/frp/pkg/util/xlog"
+	_ "github.com/fatedier/frp/web/frps"
 	"github.com/fatedier/frp/server"
 )
 
