@@ -10,6 +10,7 @@ import (
 )
 
 const frpRepository = "https://github.com/LazuliKao/frp.git"
+const frpCommit = "189fade4942d1ea172988e73938edea762db4beb"
 
 func run(dir, name string, args ...string) error {
 	cmd := exec.Command(name, args...)
