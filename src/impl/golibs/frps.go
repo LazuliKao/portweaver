@@ -49,8 +49,8 @@ var (
 )
 
 type serverWrapper struct {
+	// serversMutex protects the lifecycle fields; logMutex protects only logs.
 	service   *server.Service
-	ctx       context.Context
 	cancel    context.CancelFunc
 	config    *v1.ServerConfig
 	name      string
@@ -65,14 +65,11 @@ func createServer(cfg *v1.ServerConfig, name string) C.int {
 	serversMutex.Lock()
 	defer serversMutex.Unlock()
 
-	ctx, cancel := context.WithCancel(context.Background())
 	if name == "" {
 		name = fmt.Sprintf("server-%d", nextServerID)
 	}
 
 	wrapper := &serverWrapper{
-		ctx:       ctx,
-		cancel:    cancel,
 		config:    cfg,
 		name:      name,
 		routingID: "",
@@ -301,9 +298,9 @@ func FrpsValidateConfig(content *C.char, format *C.char) *C.char {
 
 //export FrpsStartServer
 func FrpsStartServer(serverID C.int) C.int {
-	serversMutex.RLock()
+	serversMutex.Lock()
+	defer serversMutex.Unlock()
 	wrapper, ok := servers[int(serverID)]
-	serversMutex.RUnlock()
 	if !ok {
 		return -1
 	}
@@ -336,8 +333,7 @@ func FrpsStartServer(serverID C.int) C.int {
 		AddPrefix(xlog.LogPrefix{Name: "routing-id", Value: "pw:" + routingID, Priority: 1}).
 		AppendPrefix(name)
 
-	ctxWithLogger := xlog.NewContext(wrapper.ctx, serverXLog)
-	wrapper.ctx = ctxWithLogger
+	ctx, cancel := context.WithCancel(xlog.NewContext(context.Background(), serverXLog))
 
 	if lvl == "trace" || lvl == "debug" {
 		ts := time.Now().Format("2006-01-02 15:04:05.000")
@@ -364,24 +360,33 @@ func FrpsStartServer(serverID C.int) C.int {
 		wrapper.logMutex.Unlock()
 	}
 
-	svr, err := server.NewService(wrapper.ctx, wrapper.config)
+	svr, err := server.NewService(ctx, wrapper.config)
 	if err != nil {
+		cancel()
+		unregisterInstanceWriter(routingID)
+		wrapper.status = "error"
+		wrapper.lastError = err.Error()
 		fmt.Fprintf(os.Stderr, "Failed to create frp server service: %v\n", err)
 		return -2
 	}
 
 	wrapper.service = svr
+	wrapper.cancel = cancel
+	wrapper.status = "running"
+	wrapper.lastError = ""
 
 	go func() {
 		defer unregisterInstanceWriter(routingID)
 
-		wrapper.logMutex.Lock()
-		wrapper.status = "running"
-		wrapper.logMutex.Unlock()
-		svr.Run(wrapper.ctx)
-		wrapper.logMutex.Lock()
-		defer wrapper.logMutex.Unlock()
-		wrapper.status = "stopped"
+		defer cancel()
+		svr.Run(ctx)
+		serversMutex.Lock()
+		defer serversMutex.Unlock()
+		if wrapper.service == svr {
+			wrapper.service = nil
+			wrapper.cancel = nil
+			wrapper.status = "stopped"
+		}
 	}()
 	return 0
 }
@@ -396,23 +401,7 @@ func FrpsStopServer(serverID C.int) C.int {
 		return -1
 	}
 
-	if wrapper.cancel != nil {
-		wrapper.cancel()
-	}
-
-	if wrapper.service != nil {
-		// Cancelling the context does not unblock the accept loop, so the bind
-		// port stays bound until the service is closed explicitly.
-		_ = wrapper.service.Close()
-		wrapper.service = nil
-	}
-
-	unregisterInstanceWriter(wrapper.routingID)
-
-	wrapper.logMutex.Lock()
-	wrapper.status = "stopped"
-	wrapper.logMutex.Unlock()
-
+	stopServerLocked(wrapper)
 	return 0
 }
 
@@ -426,19 +415,25 @@ func FrpsDestroyServer(serverID C.int) C.int {
 		return -1
 	}
 
+	stopServerLocked(wrapper)
+	delete(servers, int(serverID))
+
+	return 0
+}
+
+// stopServerLocked closes the listener before a replacement can start.
+func stopServerLocked(wrapper *serverWrapper) {
 	if wrapper.cancel != nil {
 		wrapper.cancel()
+		wrapper.cancel = nil
 	}
-
 	if wrapper.service != nil {
 		_ = wrapper.service.Close()
 		wrapper.service = nil
 	}
-
 	unregisterInstanceWriter(wrapper.routingID)
-	delete(servers, int(serverID))
-
-	return 0
+	wrapper.status = "stopped"
+	wrapper.lastError = ""
 }
 
 //export FrpsGetVersion
@@ -455,18 +450,12 @@ func FrpsFreeString(str *C.char) {
 //export FrpsGetStatus
 func FrpsGetStatus(serverID C.int) *C.char {
 	serversMutex.RLock()
-	wrapper, ok := servers[int(serverID)]
-	serversMutex.RUnlock()
+	defer serversMutex.RUnlock()
 
-	if !ok {
-		return C.CString(`{"status":"unknown","last_error":"server not found"}`)
+	if wrapper := servers[int(serverID)]; wrapper != nil {
+		return encodeServerStats(serverStatsLocked(wrapper))
 	}
-
-	wrapper.logMutex.Lock()
-	defer wrapper.logMutex.Unlock()
-
-	statusJSON := fmt.Sprintf(`{"status":"%s","last_error":"%s"}`, wrapper.status, wrapper.lastError)
-	return C.CString(statusJSON)
+	return encodeServerStats(ServerStats{Status: "unknown", LastError: "server not found"})
 }
 
 //export FrpsGetLogs
@@ -515,14 +504,14 @@ func FrpsCleanup() {
 	defer serversMutex.Unlock()
 
 	for _, wrapper := range servers {
-		wrapper.cancel()
+		stopServerLocked(wrapper)
 	}
 
 	servers = make(map[int]*serverWrapper)
 	resetSharedLogger()
 }
 
-// ServerStats represents aggregated FRPS server statistics
+// ServerStats represents FRPS runtime statistics for one or more instances.
 type ServerStats struct {
 	Status      string `json:"status"`
 	LastError   string `json:"last_error"`
@@ -531,66 +520,40 @@ type ServerStats struct {
 	ServerCount int    `json:"server_count"`
 }
 
+func serverStatsLocked(wrapper *serverWrapper) ServerStats {
+	stats := ServerStats{Status: wrapper.status, LastError: wrapper.lastError, ServerCount: 1}
+	if wrapper.status == "running" && wrapper.service != nil {
+		runtime := wrapper.service.RuntimeStats()
+		stats.ClientCount = runtime.ClientCount
+		stats.ProxyCount = runtime.ProxyCount
+	}
+	return stats
+}
+
+func encodeServerStats(stats ServerStats) *C.char {
+	data, _ := json.Marshal(stats) // Only strings and integers; this cannot fail.
+	return C.CString(string(data))
+}
+
 //export FrpsGetServerStats
 func FrpsGetServerStats() *C.char {
 	serversMutex.RLock()
 	defer serversMutex.RUnlock()
 
-	serverCount := len(servers)
-	if serverCount == 0 {
-		result := ServerStats{
-			Status:      "stopped",
-			LastError:   "",
-			ClientCount: 0,
-			ProxyCount:  0,
-			ServerCount: 0,
-		}
-		jsonBytes, _ := json.Marshal(result)
-		return C.CString(string(jsonBytes))
-	}
-
-	hasError := false
-	hasRunning := false
-	var lastError string
-	proxyCount := 0
-
+	result := ServerStats{Status: "stopped"}
 	for _, wrapper := range servers {
-		wrapper.logMutex.Lock()
-		if wrapper.status == "running" {
-			hasRunning = true
-		} else if wrapper.status == "error" {
-			hasError = true
-			if wrapper.lastError != "" && lastError == "" {
-				lastError = wrapper.lastError
+		stats := serverStatsLocked(wrapper)
+		result.ClientCount += stats.ClientCount
+		result.ProxyCount += stats.ProxyCount
+		result.ServerCount += stats.ServerCount
+		if stats.Status == "error" {
+			result.Status = "error"
+			if result.LastError == "" {
+				result.LastError = stats.LastError
 			}
-		}
-		wrapper.logMutex.Unlock()
-
-		// Try to get proxy count from server service if available
-		if wrapper.service != nil {
-			// FRP server doesn't expose this easily, but we can try
-			// For now, we'll estimate based on running servers
+		} else if stats.Status == "running" && result.Status == "stopped" {
+			result.Status = "running"
 		}
 	}
-
-	// Determine overall status
-	var status string
-	if hasError {
-		status = "error"
-	} else if hasRunning {
-		status = "running"
-	} else {
-		status = "stopped"
-	}
-
-	result := ServerStats{
-		Status:      status,
-		LastError:   lastError,
-		ClientCount: 0, // Would need dashboard API for actual client count
-		ProxyCount:  proxyCount,
-		ServerCount: serverCount,
-	}
-
-	jsonBytes, _ := json.Marshal(result)
-	return C.CString(string(jsonBytes))
+	return encodeServerStats(result)
 }

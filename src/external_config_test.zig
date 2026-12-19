@@ -9,6 +9,7 @@ const runtime_controller = @import("runtime_controller.zig");
 const frpc_forward = if (build_options.frpc_mode) @import("impl/frpc_forward.zig") else struct {};
 const frps_forward = if (build_options.frps_mode) @import("impl/frps_forward.zig") else struct {};
 const frps_lib = if (build_options.frps_mode) @import("impl/frps/libfrps.zig") else struct {};
+const frpc_lib = if (build_options.frpc_mode) @import("impl/frpc/libfrpc.zig") else struct {};
 
 /// Absolute, forward-slash root accepted by the external configuration path
 /// rules on every host, including Windows drive-qualified paths.
@@ -451,6 +452,43 @@ fn buildTunnelConfig(
     return cfg;
 }
 
+const FrpsCounts = struct { clients: usize, proxies: usize };
+
+fn waitForFrpsCounts(allocator: std.mem.Allocator, one: FrpsCounts, two: FrpsCounts) !void {
+    for (0..100) |_| {
+        const summaries = try frps_forward.getAllServerSummaries(allocator);
+        defer {
+            for (summaries) |summary| {
+                allocator.free(summary.name);
+                allocator.free(summary.status);
+                allocator.free(summary.last_error);
+            }
+            allocator.free(summaries);
+        }
+        try testing.expectEqual(@as(usize, 2), summaries.len);
+        var matches: usize = 0;
+        for (summaries) |summary| {
+            try testing.expectEqualStrings("running", summary.status);
+            try testing.expectEqual(@as(usize, 1), summary.server_count);
+            const expected = if (std.mem.eql(u8, summary.name, "srv1")) one else expected: {
+                try testing.expectEqualStrings("srv2", summary.name);
+                break :expected two;
+            };
+            if (summary.client_count == expected.clients and summary.proxy_count == expected.proxies) matches += 1;
+        }
+        if (matches == 2) {
+            const total = try frps_lib.getServerStats(allocator);
+            defer allocator.free(total.status);
+            defer allocator.free(total.last_error);
+            if (total.client_count == one.clients + two.clients and
+                total.proxy_count == one.proxies + two.proxies and total.server_count == 2) return;
+        }
+        compat.sleepNanos(100 * std.time.ns_per_ms);
+    }
+    std.debug.print("FRPS counts did not converge to srv1={any}, srv2={any}\n", .{ one, two });
+    return error.FrpsCountsDidNotConverge;
+}
+
 test "full chain: rewritten FRPC external config moves the tunnel and preserves unrelated nodes" {
     if (!build_options.frpc_mode or !build_options.frps_mode) return error.SkipZigTest;
 
@@ -488,6 +526,21 @@ test "full chain: rewritten FRPC external config moves the tunnel and preserves 
 
     try waitForTunnel(alpha_remote_one, "alpha-through-server-one");
     try waitForTunnel(beta_remote, "beta-through-server-one");
+    const one_busy: FrpsCounts = .{ .clients = 2, .proxies = 2 };
+    const idle: FrpsCounts = .{ .clients = 0, .proxies = 0 };
+    try waitForFrpsCounts(backing, one_busy, idle);
+
+    // A named session without proxies still counts as a client. Disconnecting
+    // retains its registry record, but it must stop counting until reconnection.
+    const named_config = try std.fmt.allocPrint(allocator, "{s}clientID = \"status-client\"\n", .{try frpcToml(allocator, frps_two_port, "token-two")});
+    for (0..2) |_| {
+        var client = try frpc_lib.FrpcClient.initFromContent(allocator, named_config, "toml", "status-client", false, false);
+        defer client.deinit();
+        try client.start();
+        try waitForFrpsCounts(backing, one_busy, .{ .clients = 1, .proxies = 0 });
+        try client.stop();
+        try waitForFrpsCounts(backing, one_busy, idle);
+    }
 
     const beta_digest_before = controller.external_digests.get(.frpc, "beta").?;
 
@@ -500,6 +553,8 @@ test "full chain: rewritten FRPC external config moves the tunnel and preserves 
 
     try waitForTunnel(alpha_remote_two, "alpha-through-server-two");
     try waitForTunnel(beta_remote, "beta-through-server-one");
+    const active: FrpsCounts = .{ .clients = 1, .proxies = 1 };
+    try waitForFrpsCounts(backing, active, active);
 
     const alpha_digest = controller.external_digests.get(.frpc, "alpha").?;
     try testing.expectEqualSlices(u8, &external_config.digestOf(alpha_v2), &alpha_digest);

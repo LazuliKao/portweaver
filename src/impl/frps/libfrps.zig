@@ -229,12 +229,12 @@ pub const FrpsServer = struct {
         _ = c.FrpsDestroyServer(self.id);
     }
 
-    pub fn getStatus(self: *FrpsServer, allocator: std.mem.Allocator) ![]const u8 {
+    /// Caller owns the returned status and last_error strings.
+    pub fn getStats(self: *FrpsServer, allocator: std.mem.Allocator) !ServerStats {
         const c_status = c.FrpsGetStatus(self.id);
         defer c.FrpsFreeString(c_status);
 
-        const len = std.mem.len(c_status);
-        return try allocator.dupe(u8, c_status[0..len]);
+        return parseServerStatsJson(allocator, std.mem.span(c_status));
     }
 
     pub fn getLogs(self: *FrpsServer, allocator: std.mem.Allocator) ![]const u8 {
@@ -271,11 +271,11 @@ pub fn getVersion(allocator: std.mem.Allocator) ![]const u8 {
 }
 
 pub const ServerStats = struct {
-    status: []const u8,
-    last_error: []const u8,
-    client_count: usize,
-    proxy_count: usize,
-    server_count: usize,
+    status: []const u8 = "unknown",
+    last_error: []const u8 = "",
+    client_count: usize = 0,
+    proxy_count: usize = 0,
+    server_count: usize = 0,
 };
 
 pub fn getServerStats(allocator: std.mem.Allocator) !ServerStats {
@@ -289,66 +289,13 @@ pub fn getServerStats(allocator: std.mem.Allocator) !ServerStats {
 }
 
 fn parseServerStatsJson(allocator: std.mem.Allocator, json: []const u8) !ServerStats {
-    var status: []const u8 = "unknown";
-    var last_error: []const u8 = "";
-    var client_count: usize = 0;
-    var proxy_count: usize = 0;
-    var server_count: usize = 0;
-
-    if (std.mem.indexOf(u8, json, "\"status\":\"")) |start| {
-        const value_start = start + 10;
-        if (std.mem.indexOfPos(u8, json, value_start, "\"")) |end| {
-            status = json[value_start..end];
-        }
-    }
-
-    if (std.mem.indexOf(u8, json, "\"last_error\":\"")) |start| {
-        const value_start = start + 14;
-        if (std.mem.indexOfPos(u8, json, value_start, "\"")) |end| {
-            last_error = json[value_start..end];
-        }
-    }
-
-    if (std.mem.indexOf(u8, json, "\"client_count\":")) |start| {
-        const value_start = start + 15;
-        if (std.mem.indexOfPos(u8, json, value_start, ",")) |end| {
-            const num_str = json[value_start..end];
-            client_count = std.fmt.parseInt(usize, num_str, 10) catch 0;
-        } else if (std.mem.indexOfPos(u8, json, value_start, "}")) |end| {
-            const num_str = json[value_start..end];
-            client_count = std.fmt.parseInt(usize, num_str, 10) catch 0;
-        }
-    }
-
-    if (std.mem.indexOf(u8, json, "\"proxy_count\":")) |start| {
-        const value_start = start + 14;
-        if (std.mem.indexOfPos(u8, json, value_start, ",")) |end| {
-            const num_str = json[value_start..end];
-            proxy_count = std.fmt.parseInt(usize, num_str, 10) catch 0;
-        } else if (std.mem.indexOfPos(u8, json, value_start, "}")) |end| {
-            const num_str = json[value_start..end];
-            proxy_count = std.fmt.parseInt(usize, num_str, 10) catch 0;
-        }
-    }
-
-    if (std.mem.indexOf(u8, json, "\"server_count\":")) |start| {
-        const value_start = start + 15;
-        if (std.mem.indexOfPos(u8, json, value_start, ",")) |end| {
-            const num_str = json[value_start..end];
-            server_count = std.fmt.parseInt(usize, num_str, 10) catch 0;
-        } else if (std.mem.indexOfPos(u8, json, value_start, "}")) |end| {
-            const num_str = json[value_start..end];
-            server_count = std.fmt.parseInt(usize, num_str, 10) catch 0;
-        }
-    }
-
-    return ServerStats{
-        .status = try allocator.dupe(u8, status),
-        .last_error = try allocator.dupe(u8, last_error),
-        .client_count = client_count,
-        .proxy_count = proxy_count,
-        .server_count = server_count,
-    };
+    const parsed = try std.json.parseFromSlice(ServerStats, allocator, json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    var stats = parsed.value;
+    stats.status = try allocator.dupe(u8, stats.status);
+    errdefer allocator.free(stats.status);
+    stats.last_error = try allocator.dupe(u8, stats.last_error);
+    return stats;
 }
 
 pub fn cleanup() void {
@@ -359,7 +306,7 @@ test "frps stats: parseServerStatsJson extracts all fields" {
     const allocator = std.testing.allocator;
     const stats = try parseServerStatsJson(
         allocator,
-        "{\"status\":\"running\",\"last_error\":\"\",\"client_count\":12,\"proxy_count\":34,\"server_count\":2}",
+        "{\"status\":\"running\",\"last_error\":\"bind \\\"failed\\\"\",\"client_count\":12,\"proxy_count\":34,\"server_count\":2}",
     );
     defer {
         allocator.free(stats.status);
@@ -367,17 +314,17 @@ test "frps stats: parseServerStatsJson extracts all fields" {
     }
 
     try std.testing.expectEqualStrings("running", stats.status);
-    try std.testing.expectEqualStrings("", stats.last_error);
+    try std.testing.expectEqualStrings("bind \"failed\"", stats.last_error);
     try std.testing.expectEqual(@as(usize, 12), stats.client_count);
     try std.testing.expectEqual(@as(usize, 34), stats.proxy_count);
     try std.testing.expectEqual(@as(usize, 2), stats.server_count);
 }
 
-test "frps stats: parseServerStatsJson falls back on missing and invalid fields" {
+test "frps stats: parseServerStatsJson defaults missing fields" {
     const allocator = std.testing.allocator;
     const stats = try parseServerStatsJson(
         allocator,
-        "{\"status\":\"degraded\",\"client_count\":bad,\"proxy_count\":7}",
+        "{\"status\":\"degraded\",\"proxy_count\":7}",
     );
     defer {
         allocator.free(stats.status);

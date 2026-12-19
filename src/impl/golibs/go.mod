@@ -59,4 +59,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/fatedier/frp => github.com/LazuliKao/frp v0.49.1-0.20261212063051-d05cf9743d70
+replace github.com/fatedier/frp => github.com/LazuliKao/frp v0.49.1-0.20261219181123-85e2168875a4

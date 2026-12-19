@@ -3,7 +3,6 @@ const types = @import("../config/types.zig");
 const project_status = @import("project_status.zig");
 const libfrps = @import("frps/libfrps.zig");
 const common = @import("app_forward/common.zig");
-const frp_common = @import("frp_common.zig");
 const compat = @import("../compat.zig");
 const build_options = @import("build_options");
 const external_config = @import("external_config.zig");
@@ -309,29 +308,16 @@ pub fn getServerStatus(allocator: std.mem.Allocator, node_name: []const u8) !str
         };
     };
 
-    // Server exists but not started
-    if (!holder.started) {
-        std.log.debug("[FRPS] Server {s} exists but not started", .{node_name});
-        return .{
-            .status = try allocator.dupe(u8, "stopped"),
-            .last_error = try allocator.dupe(u8, ""),
-            .logs = try allocator.dupe(u8, ""),
-        };
-    }
-
-    // Server is started - get actual status and logs
-    const status_json = try holder.server.getStatus(allocator);
-    defer allocator.free(status_json);
-    const logs = try holder.server.getLogs(allocator);
-    errdefer allocator.free(logs);
-
-    const parsed = try frp_common.parseStatusJson(allocator, status_json);
-    // Note: logs is already owned by caller, parsed.status and parsed.last_error also owned
+    holder.lock.lockUncancelable(compat.io());
+    defer holder.lock.unlock(compat.io());
+    const stats = try holder.server.getStats(allocator);
+    errdefer allocator.free(stats.status);
+    errdefer allocator.free(stats.last_error);
 
     return .{
-        .status = parsed.status,
-        .last_error = parsed.last_error,
-        .logs = logs,
+        .status = stats.status,
+        .last_error = stats.last_error,
+        .logs = try holder.server.getLogs(allocator),
     };
 }
 
@@ -411,21 +397,9 @@ pub fn freeServerSummaries(allocator: std.mem.Allocator, items: []ServerSummary)
 
 /// Returns a slice of per-node server summaries. Caller must call freeServerSummaries.
 pub fn getAllServerSummaries(allocator: std.mem.Allocator) ![]ServerSummary {
-    var node_names = std.array_list.Managed([]const u8).init(allocator);
-    defer {
-        for (node_names.items) |n| allocator.free(n);
-        node_names.deinit();
-    }
-    {
-        servers_lock.lockUncancelable(compat.io());
-        defer servers_lock.unlock(compat.io());
-        if (servers) |map| {
-            var it = map.iterator();
-            while (it.next()) |entry| {
-                try node_names.append(try allocator.dupe(u8, entry.key_ptr.*));
-            }
-        }
-    }
+    servers_lock.lockUncancelable(compat.io());
+    defer servers_lock.unlock(compat.io());
+    const map = servers orelse return allocator.alloc(ServerSummary, 0);
 
     var list = std.array_list.Managed(ServerSummary).init(allocator);
     errdefer {
@@ -437,35 +411,23 @@ pub fn getAllServerSummaries(allocator: std.mem.Allocator) ![]ServerSummary {
         list.deinit();
     }
 
-    // Get aggregate counts once (global stats across all FRPS instances)
-    var agg_client_count: usize = 0;
-    var agg_proxy_count: usize = 0;
-    var agg_server_count: usize = 0;
-    if (libfrps.getServerStats(allocator)) |stats| {
-        defer allocator.free(stats.status);
-        defer allocator.free(stats.last_error);
-        agg_client_count = stats.client_count;
-        agg_proxy_count = stats.proxy_count;
-        agg_server_count = stats.server_count;
-    } else |_| {}
-
-    for (node_names.items) |name| {
-        const result = getServerStatus(allocator, name) catch |err| {
-            std.log.warn("[FRPS] getAllServerSummaries: getServerStatus failed for {s}: {any}", .{ name, err });
-            continue;
-        };
-        defer allocator.free(result.logs);
-        errdefer allocator.free(result.status);
-        errdefer allocator.free(result.last_error);
-        const name_copy = try allocator.dupe(u8, name);
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const holder = entry.value_ptr.*;
+        holder.lock.lockUncancelable(compat.io());
+        defer holder.lock.unlock(compat.io());
+        const stats = try holder.server.getStats(allocator);
+        errdefer allocator.free(stats.status);
+        errdefer allocator.free(stats.last_error);
+        const name_copy = try allocator.dupe(u8, entry.key_ptr.*);
         errdefer allocator.free(name_copy);
         try list.append(ServerSummary{
             .name = name_copy,
-            .status = result.status,
-            .client_count = agg_client_count,
-            .proxy_count = agg_proxy_count,
-            .server_count = agg_server_count,
-            .last_error = result.last_error,
+            .status = stats.status,
+            .client_count = stats.client_count,
+            .proxy_count = stats.proxy_count,
+            .server_count = stats.server_count,
+            .last_error = stats.last_error,
         });
     }
 
