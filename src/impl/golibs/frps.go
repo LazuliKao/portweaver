@@ -18,6 +18,7 @@ package main
 //     int* max_pool_count;
 //     int* max_ports_per_client;
 //     bool* tcp_mux;
+//     bool* tls_force;
 //     const char* allow_ports;
 // } FrpsConfig;
 import "C"
@@ -181,6 +182,9 @@ func FrpsCreateServer(cConfig *C.FrpsConfig) C.int {
 	if cConfig.tcp_mux != nil {
 		val := bool(*cConfig.tcp_mux)
 		cfg.Transport.TCPMux = &val
+	}
+	if cConfig.tls_force != nil {
+		cfg.Transport.TLS.Force = bool(*cConfig.tls_force)
 	}
 
 	// Access Control

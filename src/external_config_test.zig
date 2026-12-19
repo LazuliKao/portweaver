@@ -801,3 +801,96 @@ test "full chain: external client reconnects when its server starts late" {
         return error.SkipZigTest;
     }
 }
+
+const tls_frps_port: u16 = 22900;
+const tls_remote: u16 = 22901;
+
+fn addBuiltinFrpcNode(
+    allocator: std.mem.Allocator,
+    nodes: *std.StringHashMap(config.FrpcNode),
+    name: []const u8,
+    server: []const u8,
+    port: u16,
+    token: []const u8,
+    tls_enable: bool,
+) !void {
+    try nodes.put(try allocator.dupe(u8, name), .{
+        .server = try allocator.dupe(u8, server),
+        .port = port,
+        .token = try allocator.dupe(u8, token),
+        .tls_enable = tls_enable,
+    });
+}
+
+test "full chain: builtin transport TLS options control plaintext and forced-TLS connections" {
+    if (build_options.frpc_mode and build_options.frps_mode) {
+        const backing = testing.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(backing);
+        defer arena_state.deinit();
+        const allocator = arena_state.allocator();
+
+        var echo = EchoServer{ .port = echo_port };
+        try echo.start();
+        defer echo.shutdown();
+
+        // 1. Default builtin client (tls_enable = true) connects to default builtin server (tls_force = null).
+        var cfg = try makeBaseConfig(allocator);
+        try addBuiltinFrpsNode(allocator, &cfg.frps_nodes, "srv", tls_frps_port, "token-tls");
+        try addBuiltinFrpcNode(allocator, &cfg.frpc_nodes, "cli", "127.0.0.1", tls_frps_port, "token-tls", true);
+        try addSingleTunnelProject(allocator, &cfg, "tls-tunnel", "cli", tls_remote);
+
+        var controller = try runtime_controller.RuntimeController.init(allocator, cfg);
+        defer controller.deinit();
+        _ = try controller.start();
+        try waitForTunnel(tls_remote, "default-tls-on");
+
+        // 2. Client with tls_enable = false connects to server with tls_force = false.
+        var plain_cfg = try makeBaseConfig(allocator);
+        try plain_cfg.frps_nodes.put(try allocator.dupe(u8, "srv"), .{
+            .bind_addr = try allocator.dupe(u8, "127.0.0.1"),
+            .bind_port = tls_frps_port,
+            .auth_token = try allocator.dupe(u8, "token-tls"),
+            .tls_force = false,
+        });
+        try addBuiltinFrpcNode(allocator, &plain_cfg.frpc_nodes, "cli", "127.0.0.1", tls_frps_port, "token-tls", false);
+        try addSingleTunnelProject(allocator, &plain_cfg, "tls-tunnel", "cli", tls_remote);
+
+        const plain_report = controller.applyConfig(&plain_cfg);
+        try testing.expect(plain_report.status != .rejected);
+        try waitForTunnel(tls_remote, "plain-allowed");
+
+        // 3. Server with tls_force = true rejects client with tls_enable = false.
+        var mismatch_cfg = try makeBaseConfig(allocator);
+        try mismatch_cfg.frps_nodes.put(try allocator.dupe(u8, "srv"), .{
+            .bind_addr = try allocator.dupe(u8, "127.0.0.1"),
+            .bind_port = tls_frps_port,
+            .auth_token = try allocator.dupe(u8, "token-tls"),
+            .tls_force = true,
+        });
+        try addBuiltinFrpcNode(allocator, &mismatch_cfg.frpc_nodes, "cli", "127.0.0.1", tls_frps_port, "token-tls", false);
+        try addSingleTunnelProject(allocator, &mismatch_cfg, "tls-tunnel", "cli", tls_remote);
+
+        const mismatch_report = controller.applyConfig(&mismatch_cfg);
+        try testing.expect(mismatch_report.status != .rejected);
+        try waitForRefused(tls_remote);
+        compat.sleepNanos(1000 * std.time.ns_per_ms);
+        try testing.expect(!canConnect(tls_remote));
+
+        // 4. Reloading client back to tls_enable = true restores the tunnel against the forced-TLS server.
+        var restored_cfg = try makeBaseConfig(allocator);
+        try restored_cfg.frps_nodes.put(try allocator.dupe(u8, "srv"), .{
+            .bind_addr = try allocator.dupe(u8, "127.0.0.1"),
+            .bind_port = tls_frps_port,
+            .auth_token = try allocator.dupe(u8, "token-tls"),
+            .tls_force = true,
+        });
+        try addBuiltinFrpcNode(allocator, &restored_cfg.frpc_nodes, "cli", "127.0.0.1", tls_frps_port, "token-tls", true);
+        try addSingleTunnelProject(allocator, &restored_cfg, "tls-tunnel", "cli", tls_remote);
+
+        const restored_report = controller.applyConfig(&restored_cfg);
+        try testing.expect(restored_report.status != .rejected);
+        try waitForTunnel(tls_remote, "forced-tls-restored");
+    } else {
+        return error.SkipZigTest;
+    }
+}

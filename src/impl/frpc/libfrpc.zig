@@ -41,7 +41,7 @@ pub const FrpcClient = struct {
     extern fn FrpcCreateClientFromContent(content: [*:0]const u8, format: [*:0]const u8, client_name: [*:0]const u8) c_int;
     extern fn FrpcValidateConfig(content: [*:0]const u8, format: [*:0]const u8) [*:0]u8;
 
-    pub fn init(allocator: std.mem.Allocator, server_addr: []const u8, server_port: u16, token: ?[]const u8, log_level: ?[]const u8, client_name: ?[]const u8, use_encryption: bool, use_compression: bool) !FrpcClient {
+    pub fn init(allocator: std.mem.Allocator, server_addr: []const u8, server_port: u16, token: ?[]const u8, log_level: ?[]const u8, client_name: ?[]const u8, use_encryption: bool, use_compression: bool, tls_enable: bool) !FrpcClient {
         try ensureFrpcInit();
         const c_addr = try allocator.dupeSentinel(u8, server_addr, 0);
         defer allocator.free(c_addr);
@@ -72,6 +72,7 @@ pub const FrpcClient = struct {
             if (client_name_buf) |cnb| cnb.ptr else null,
             if (use_encryption) @as(c_int, 1) else @as(c_int, 0),
             if (use_compression) @as(c_int, 1) else @as(c_int, 0),
+            if (tls_enable) @as(c_int, 1) else @as(c_int, 0),
         );
         if (client_id < 0) {
             return FrpcError.CreateClientFailed;

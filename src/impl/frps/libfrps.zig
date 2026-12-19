@@ -44,6 +44,7 @@ pub const FrpsServer = struct {
         max_pool_count: ?u32 = null,
         max_ports_per_client: ?u32 = null,
         tcp_mux: ?bool = null,
+        tls_force: ?bool = null,
         // === Access control ===
         allow_ports: ?[]const u8 = null,
     };
@@ -62,6 +63,7 @@ pub const FrpsServer = struct {
         max_pool_count: ?*c_int,
         max_ports_per_client: ?*c_int,
         tcp_mux: ?*bool,
+        tls_force: ?*bool,
         allow_ports: ?[*:0]const u8,
     };
 
@@ -115,6 +117,7 @@ pub const FrpsServer = struct {
         var max_pool_val: c_int = undefined;
         var max_ports_val: c_int = undefined;
         var tcp_mux_val: bool = undefined;
+        var tls_force_val: bool = undefined;
 
         const c_config = CFrpsConfig{
             .server_name = c_name,
@@ -143,6 +146,10 @@ pub const FrpsServer = struct {
             .tcp_mux = if (config.tcp_mux) |p| blk: {
                 tcp_mux_val = p;
                 break :blk &tcp_mux_val;
+            } else null,
+            .tls_force = if (config.tls_force) |p| blk: {
+                tls_force_val = p;
+                break :blk &tls_force_val;
             } else null,
             .allow_ports = c_allow_ports,
         };

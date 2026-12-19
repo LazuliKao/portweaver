@@ -1883,3 +1883,27 @@ test "applyConfig keeps the running generation when an external configuration is
     try std.testing.expect(controller.current_config.frpc_nodes.contains("present"));
     try std.testing.expect(!controller.current_config.frpc_nodes.contains("missing"));
 }
+
+test "FRP transport TLS changes mark client and server nodes as changed" {
+    const allocator = std.testing.allocator;
+    var old_cfg = try makeTestConfig(allocator, "project", false);
+    defer old_cfg.deinit(allocator);
+    var new_cfg = try makeTestConfig(allocator, "project", false);
+    defer new_cfg.deinit(allocator);
+
+    try old_cfg.frpc_nodes.put(try allocator.dupe(u8, "client"), .{ .server = try allocator.dupe(u8, "127.0.0.1"), .port = 7000 });
+    try new_cfg.frpc_nodes.put(try allocator.dupe(u8, "client"), .{ .server = try allocator.dupe(u8, "127.0.0.1"), .port = 7000, .tls_enable = false });
+
+    var affected = StringSet.init(allocator);
+    defer affected.deinit();
+    try collectChangedFrpcNodes(&affected, &old_cfg, &new_cfg);
+    try std.testing.expect(affected.contains("client"));
+
+    const default_srv = config_types.FrpsNode{};
+    const forced_srv = config_types.FrpsNode{ .tls_force = true };
+    const plain_srv = config_types.FrpsNode{ .tls_force = false };
+    try std.testing.expect(frpsNodeUnchanged(default_srv, default_srv, &old_cfg, &new_cfg));
+    try std.testing.expect(!frpsNodeUnchanged(default_srv, forced_srv, &old_cfg, &new_cfg));
+    try std.testing.expect(!frpsNodeUnchanged(default_srv, plain_srv, &old_cfg, &new_cfg));
+    try std.testing.expect(!frpsNodeUnchanged(plain_srv, forced_srv, &old_cfg, &new_cfg));
+}

@@ -185,6 +185,8 @@ pub const FrpcNode = struct {
     log_level: []const u8 = "",
     use_encryption: bool = true,
     use_compression: bool = true,
+    /// 是否启用传输层 TLS (FRP v1: Transport.TLS.Enable, default: true)
+    tls_enable: bool = true,
     source: FrpNodeConfigSource = .{},
 
     pub fn deinit(self: *FrpcNode, allocator: std.mem.Allocator) void {
@@ -203,6 +205,7 @@ pub const FrpcNode = struct {
             std.mem.eql(u8, a.log_level, b.log_level) and
             a.use_encryption == b.use_encryption and
             a.use_compression == b.use_compression and
+            a.tls_enable == b.tls_enable and
             a.source.eql(b.source);
     }
 };
@@ -232,6 +235,8 @@ pub const FrpsNode = struct {
     max_ports_per_client: ?u32 = null,
     /// TCP 多路复用 (FRP v1: Transport.TCPMux, default: true)
     tcp_mux: ?bool = null,
+    /// 仅接受 TLS 加密的客户端连接 (FRP v1: Transport.TLS.Force, default: false)
+    tls_force: ?bool = null,
 
     // === WebServerConfig fields (flattened) ===
     /// Dashboard/管理界面地址 (FRP v1: WebServer.Addr)
@@ -272,6 +277,7 @@ pub const FrpsNode = struct {
             a.max_pool_count == b.max_pool_count and
             a.max_ports_per_client == b.max_ports_per_client and
             a.tcp_mux == b.tcp_mux and
+            a.tls_force == b.tls_force and
             eqlOptionalSlices(a.dashboard_addr, b.dashboard_addr) and
             a.dashboard_port == b.dashboard_port and
             eqlOptionalSlices(a.dashboard_user, b.dashboard_user) and

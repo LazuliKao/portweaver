@@ -261,6 +261,10 @@
           "description": "FRP server address",
           "type": "string"
         },
+        "tls_enable": {
+          "description": "Enable transport TLS (FRP v1: Transport.TLS.Enable, default: true)",
+          "type": "boolean"
+        },
         "token": {
           "description": "Authentication token",
           "type": "string"
@@ -338,6 +342,10 @@
         },
         "tcp_mux": {
           "description": "Enable TCP multiplexing (FRP v1: Transport.TCPMux)",
+          "type": "boolean"
+        },
+        "tls_force": {
+          "description": "Require clients to use TLS (FRP v1: Transport.TLS.Force, default: false)",
           "type": "boolean"
         },
         "token": {

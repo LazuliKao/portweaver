@@ -85,6 +85,7 @@ fn getOrCreateServer(
                 .max_pool_count = node.max_pool_count,
                 .max_ports_per_client = node.max_ports_per_client,
                 .tcp_mux = node.tcp_mux,
+                .tls_force = node.tls_force,
                 .allow_ports = node.allow_ports,
             };
             break :blk try libfrps.FrpsServer.init(allocator, config, node_name);
@@ -134,10 +135,11 @@ pub fn startServer(
     contents: ?*const external_config.Contents,
 ) !void {
     std.log.info("[FRPS] Loading configuration for server {s}...", .{node_name});
-    std.log.debug("[FRPS] Server config - bind_port: {any}, max_pool_count: {any}, tcp_mux: {any}", .{
+    std.log.debug("[FRPS] Server config - bind_port: {any}, max_pool_count: {any}, tcp_mux: {any}, tls_force: {any}", .{
         node.bind_port,
         node.max_pool_count,
         node.tcp_mux,
+        node.tls_force,
     });
 
     const holder = try getOrCreateServer(allocator, node_name, node, contents);

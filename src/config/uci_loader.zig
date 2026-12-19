@@ -742,6 +742,8 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
                 frpc_node.use_encryption = try types.parseBool(opt_val);
             } else if (std.mem.eql(u8, opt_name, "use_compression")) {
                 frpc_node.use_compression = try types.parseBool(opt_val);
+            } else if (std.mem.eql(u8, opt_name, "tls_enable")) {
+                frpc_node.tls_enable = try types.parseBool(opt_val);
             } else if (std.mem.eql(u8, opt_name, "enabled")) {
                 frpc_node.enabled = try types.parseBool(opt_val);
             } else if (std.mem.eql(u8, opt_name, "config_mode")) {
@@ -878,6 +880,7 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
             .max_pool_count = null,
             .max_ports_per_client = null,
             .tcp_mux = null,
+            .tls_force = null,
             .dashboard_addr = null,
             .dashboard_port = null,
             .dashboard_user = null,
@@ -926,6 +929,8 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
                 frps_node.max_ports_per_client = std.fmt.parseUnsigned(u32, std.mem.trim(u8, opt_val, " \t\r\n"), 10) catch null;
             } else if (std.mem.eql(u8, opt_name, "tcp_mux")) {
                 frps_node.tcp_mux = try types.parseBool(opt_val);
+            } else if (std.mem.eql(u8, opt_name, "tls_force")) {
+                frps_node.tls_force = try types.parseBool(opt_val);
             } else if (std.mem.eql(u8, opt_name, "dashboard_addr")) {
                 const trimmed = std.mem.trim(u8, opt_val, " \t\r\n");
                 if (trimmed.len > 0) frps_node.dashboard_addr = try allocator.dupe(u8, trimmed);
@@ -1146,6 +1151,8 @@ fn checkLoadedCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, path:
     defer cfg.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), cfg.projects.len);
     try std.testing.expectEqualStrings("legacy", cfg.projects[0].port_mappings[0].frpc[0].node_name);
+    try std.testing.expectEqual(false, cfg.frpc_nodes.get("legacy").?.tls_enable);
+    try std.testing.expectEqual(@as(?bool, true), cfg.frps_nodes.get("frps").?.tls_force);
     try std.testing.expectEqual(@as(usize, 1), cfg.ddns_configs.len);
 }
 
@@ -1168,9 +1175,11 @@ test "libuci candidate ownership at every allocation boundary" {
         \\config frpc_node 'legacy'
         \\ option server 'localhost'
         \\ option port '7000'
+        \\ option tls_enable '0'
         \\config frps_node 'frps'
         \\ option auth_token 'a'
         \\ option token 'b'
+        \\ option tls_force '1'
         \\config rathole_client_node 'client'
         \\ option remote_addr 'localhost:42'
         \\ option default_token 'example'

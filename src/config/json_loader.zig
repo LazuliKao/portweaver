@@ -817,6 +817,9 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
                     if (node_obj.object.get("use_compression")) |v| {
                         if (parseJsonBool(v, ec.fieldPath("{s}.use_compression", .{np}), ec)) |b| frpc_node.use_compression = b;
                     }
+                    if (node_obj.object.get("tls_enable")) |v| {
+                        if (parseJsonBool(v, ec.fieldPath("{s}.tls_enable", .{np}), ec)) |b| frpc_node.tls_enable = b;
+                    }
                     if (node_obj.object.get("log_level")) |v| {
                         if (parseJsonString(v, ec.fieldPath("{s}.log_level", .{np}), ec)) |s|
                             frpc_node.log_level = types.dupeIfNonEmpty(a, s) catch "";
@@ -944,6 +947,9 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
                     }
                     if (node_obj.object.get("tcp_mux")) |v| {
                         if (parseJsonBool(v, ec.fieldPath("{s}.tcp_mux", .{np}), ec)) |b| frps_node.tcp_mux = b;
+                    }
+                    if (node_obj.object.get("tls_force")) |v| {
+                        if (parseJsonBool(v, ec.fieldPath("{s}.tls_force", .{np}), ec)) |b| frps_node.tls_force = b;
                     }
                     if (node_obj.object.get("dashboard_addr")) |v| {
                         if (parseJsonString(v, ec.fieldPath("{s}.dashboard_addr", .{np}), ec)) |s|
@@ -1911,6 +1917,41 @@ test "json: no leak - frps node with all optional fields" {
     defer result.deinit(alloc);
     // bind_port is now optional - this is a valid config, no errors expected
     try testing.expect(!ec.hasErrors());
+    try testing.expectEqual(@as(?bool, null), result.frps_nodes.get("node1").?.tls_force);
+}
+
+test "json: frpc tls_enable and frps tls_force defaults and explicit values" {
+    const alloc = testing.allocator;
+    const path = try writeTmpJson(alloc,
+        \\{
+        \\  "projects": [{"target_address": "127.0.0.1", "listen_port": 80, "target_port": 80}],
+        \\  "frpc_nodes": {
+        \\    "default_node": {"server": "127.0.0.1", "port": 7000},
+        \\    "plain_node": {"server": "127.0.0.1", "port": 7000, "tls_enable": false},
+        \\    "tls_node": {"server": "127.0.0.1", "port": 7000, "tls_enable": true}
+        \\  },
+        \\  "frps_nodes": {
+        \\    "default_srv": {"bind_port": 7000},
+        \\    "allow_plain_srv": {"bind_port": 7001, "tls_force": false},
+        \\    "force_tls_srv": {"bind_port": 7002, "tls_force": true}
+        \\  }
+        \\}
+    );
+    defer alloc.free(path);
+
+    var ec = types.ErrorCollector.init(alloc);
+    defer ec.deinit();
+    var result = try loadFromJsonFileWithErrors(alloc, path, &ec);
+    defer result.deinit(alloc);
+    try testing.expect(!ec.hasErrors());
+
+    try testing.expectEqual(true, result.frpc_nodes.get("default_node").?.tls_enable);
+    try testing.expectEqual(false, result.frpc_nodes.get("plain_node").?.tls_enable);
+    try testing.expectEqual(true, result.frpc_nodes.get("tls_node").?.tls_enable);
+
+    try testing.expectEqual(@as(?bool, null), result.frps_nodes.get("default_srv").?.tls_force);
+    try testing.expectEqual(@as(?bool, false), result.frps_nodes.get("allow_plain_srv").?.tls_force);
+    try testing.expectEqual(@as(?bool, true), result.frps_nodes.get("force_tls_srv").?.tls_force);
 }
 
 test "json: no leak - ddns missing name and dns_provider" {

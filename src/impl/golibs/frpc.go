@@ -163,6 +163,7 @@ func FrpcCreateClient(
 	clientName *C.char,
 	useEncryption C.int,
 	useCompression C.int,
+	tlsEnable C.int,
 ) C.int {
 	if serverAddr == nil {
 		return -1
@@ -180,6 +181,8 @@ func FrpcCreateClient(
 	cfg.LoginFailExit = &loginFailExit
 	cfg.Transport.PoolCount = 1
 	cfg.Transport.Protocol = "tcp"
+	tlsEnabled := tlsEnable != 0
+	cfg.Transport.TLS.Enable = &tlsEnabled
 
 	if logLevel != nil {
 		cfg.Log.Level = C.GoString(logLevel)

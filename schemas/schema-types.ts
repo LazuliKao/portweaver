@@ -48,6 +48,8 @@ export interface FrpcNode {
   use_encryption?: boolean;
   /** Use compression */
   use_compression?: boolean;
+  /** Enable transport TLS (FRP v1: Transport.TLS.Enable, default: true) */
+  tls_enable?: boolean;
 }
 
 /**
@@ -77,6 +79,8 @@ export interface FrpsNode {
   max_ports_per_client?: number;
   /** Enable TCP multiplexing (FRP v1: Transport.TCPMux) */
   tcp_mux?: boolean;
+  /** Require clients to use TLS (FRP v1: Transport.TLS.Force, default: false) */
+  tls_force?: boolean;
   /** Dashboard address (FRP v1: WebServer.Addr) */
   dashboard_addr?: string;
   /** Dashboard port (FRP v1: WebServer.Port) */
