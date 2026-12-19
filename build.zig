@@ -775,7 +775,11 @@ fn addGoLibrary(
         prepare_web_cmd.setCwd(b.path("src/impl/golibs"));
         prepare_web_cmd.setEnvironmentVariable("GO111MODULE", "on");
         prepare_web_cmd.setEnvironmentVariable("CGO_ENABLED", "0");
+        const frps_web_work_dir = toolCachePath(b, &.{"frps-web"});
         prepare_web_cmd.setEnvironmentVariable("PORTWEAVER_GO", go_exe);
+        prepare_web_cmd.setEnvironmentVariable("PORTWEAVER_FRPS_WEB_WORKDIR", frps_web_work_dir);
+        prepare_web_cmd.setEnvironmentVariable("GOWORK", "off");
+        go_cmd.setEnvironmentVariable("GOWORK", b.pathJoin(&.{ frps_web_work_dir, "go.work" }));
         if (use_custom_go) {
             const go_exe_path = custom_go_path orelse @panic("custom_go_path is null in use_custom_go branch");
             const go_bin_dir = std.fs.path.dirname(go_exe_path) orelse @panic("Invalid Go executable path");
