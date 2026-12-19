@@ -308,9 +308,13 @@ jobs:
             "frps_nodes": {
               "dashboard-smoke": {
                 "enabled": true,
-                "config_mode": "external_uci",
-                "config_format": "toml",
-                "config_content": "bindPort = 17031\n[auth]\nmethod = \"token\"\ntoken = \"smoke-token\"\n[webServer]\naddr = \"127.0.0.1\"\nport = 17531\nuser = \"smoke\"\npassword = \"smoke\"\n"
+                "bind_addr": "127.0.0.1",
+                "bind_port": 17031,
+                "auth_token": "smoke-token",
+                "dashboard_addr": "127.0.0.1",
+                "dashboard_port": 17531,
+                "dashboard_user": "smoke",
+                "dashboard_pwd": "smoke"
               }
             }
           }
