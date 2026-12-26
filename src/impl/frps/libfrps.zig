@@ -1,6 +1,8 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const compat = @import("../../compat.zig");
 const c = @import("c_golibs");
+const dashboard_assets = if (build_options.frps_dashboard_mode) @import("frps_dashboard_assets") else struct {};
 
 pub const FrpsError = error{
     InitFailed,
@@ -14,6 +16,8 @@ pub const FrpsError = error{
 var frps_initialized: bool = false;
 var frps_init_lock: std.Io.Mutex = .init;
 
+extern fn FrpsSetEmbeddedAssets(data: ?[*]const u8, length: usize) c_int;
+
 fn ensureFrpsInit() !void {
     frps_init_lock.lockUncancelable(compat.io());
     defer frps_init_lock.unlock(compat.io());
@@ -21,6 +25,12 @@ fn ensureFrpsInit() !void {
     if (frps_initialized) return;
 
     c.FrpsInit();
+    if (comptime build_options.frps_dashboard_mode) {
+        if (FrpsSetEmbeddedAssets(dashboard_assets.data.ptr, dashboard_assets.data.len) != 0) {
+            std.log.err("[FRPS] Failed to register embedded dashboard assets", .{});
+            return FrpsError.InitFailed;
+        }
+    }
     frps_initialized = true;
 }
 

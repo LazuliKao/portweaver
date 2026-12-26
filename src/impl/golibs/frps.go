@@ -364,7 +364,9 @@ func FrpsStartServer(serverID C.int) C.int {
 		wrapper.logMutex.Unlock()
 	}
 
-	svr, err := server.NewService(ctx, wrapper.config)
+	svr, err := server.NewServiceWithOptions(ctx, wrapper.config, server.ServiceOptions{
+		AssetsFS: frpsEmbeddedAssets(),
+	})
 	if err != nil {
 		cancel()
 		unregisterInstanceWriter(routingID)

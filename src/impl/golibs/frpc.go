@@ -3,6 +3,22 @@
 package main
 
 // void free(void *);
+// #include <stdbool.h>
+//
+// typedef struct {
+//     const char* client_name;
+//     const char* server_addr;
+//     int* server_port;
+//     const char* token;
+//     const char* log_level;
+//     bool* use_encryption;
+//     bool* use_compression;
+//     bool* tls_enable;
+//     const char* dashboard_addr;
+//     int* dashboard_port;
+//     const char* dashboard_user;
+//     const char* dashboard_pwd;
+// } FrpcConfig;
 import "C"
 import (
 	"context"
@@ -201,6 +217,72 @@ func FrpcCreateClient(
 		return -1
 	}
 	return createClient(&cfg, nil, nil, name, useEncryption != 0, useCompression != 0)
+}
+
+//export FrpcCreateClientWithConfig
+func FrpcCreateClientWithConfig(cConfig *C.FrpcConfig) C.int {
+	if cConfig == nil || cConfig.server_addr == nil {
+		return -1
+	}
+
+	cfg := v1.ClientCommonConfig{}
+	cfg.ServerAddr = C.GoString(cConfig.server_addr)
+	if cConfig.server_port != nil {
+		cfg.ServerPort = int(*cConfig.server_port)
+	}
+	if cConfig.token != nil {
+		cfg.Auth.Token = C.GoString(cConfig.token)
+	}
+
+	loginFailExit := false
+	cfg.LoginFailExit = &loginFailExit
+	cfg.Transport.PoolCount = 1
+	cfg.Transport.Protocol = "tcp"
+	tlsEnabled := true
+	if cConfig.tls_enable != nil {
+		tlsEnabled = bool(*cConfig.tls_enable)
+	}
+	cfg.Transport.TLS.Enable = &tlsEnabled
+
+	if cConfig.log_level != nil {
+		cfg.Log.Level = C.GoString(cConfig.log_level)
+	}
+	if cfg.Log.Level == "" {
+		cfg.Log.Level = "info"
+	}
+
+	if cConfig.dashboard_addr != nil {
+		cfg.WebServer.Addr = C.GoString(cConfig.dashboard_addr)
+	}
+	if cConfig.dashboard_port != nil {
+		cfg.WebServer.Port = int(*cConfig.dashboard_port)
+	}
+	if cConfig.dashboard_user != nil {
+		cfg.WebServer.User = C.GoString(cConfig.dashboard_user)
+	}
+	if cConfig.dashboard_pwd != nil {
+		cfg.WebServer.Password = C.GoString(cConfig.dashboard_pwd)
+	}
+
+	useEncryption := true
+	if cConfig.use_encryption != nil {
+		useEncryption = bool(*cConfig.use_encryption)
+	}
+	useCompression := true
+	if cConfig.use_compression != nil {
+		useCompression = bool(*cConfig.use_compression)
+	}
+
+	name := ""
+	if cConfig.client_name != nil {
+		name = C.GoString(cConfig.client_name)
+	}
+
+	if err := cfg.Complete(); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to complete FRPC configuration: %v\n", err)
+		return -1
+	}
+	return createClient(&cfg, nil, nil, name, useEncryption, useCompression)
 }
 
 //export FrpcCreateClientFromFile
@@ -464,6 +546,7 @@ func FrpcStartClient(clientID C.int) C.int {
 	svr, err := client.NewService(wrapper.ctx, client.ServiceOptions{
 		Common:                 wrapper.config,
 		ConfigSourceAggregator: wrapper.aggregator,
+		AssetsFS:               frpcEmbeddedAssets(),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to create frp service: %v\n", err)

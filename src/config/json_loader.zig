@@ -824,6 +824,22 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
                         if (parseJsonString(v, ec.fieldPath("{s}.log_level", .{np}), ec)) |s|
                             frpc_node.log_level = types.dupeIfNonEmpty(a, s) catch "";
                     }
+                    if (node_obj.object.get("dashboard_addr")) |v| {
+                        if (parseJsonString(v, ec.fieldPath("{s}.dashboard_addr", .{np}), ec)) |s|
+                            frpc_node.dashboard_addr = types.dupeIfNonEmpty(a, s) catch null;
+                    }
+                    if (node_obj.object.get("dashboard_port")) |v| {
+                        if (parseJsonPort(v, ec.fieldPath("{s}.dashboard_port", .{np}), ec)) |p|
+                            frpc_node.dashboard_port = p;
+                    }
+                    if (node_obj.object.get("dashboard_user")) |v| {
+                        if (parseJsonString(v, ec.fieldPath("{s}.dashboard_user", .{np}), ec)) |s|
+                            frpc_node.dashboard_user = types.dupeIfNonEmpty(a, s) catch null;
+                    }
+                    if (node_obj.object.get("dashboard_pwd")) |v| {
+                        if (parseJsonString(v, ec.fieldPath("{s}.dashboard_pwd", .{np}), ec)) |s|
+                            frpc_node.dashboard_pwd = types.dupeIfNonEmpty(a, s) catch null;
+                    }
                     if (node_obj.object.get("enabled")) |v| {
                         if (parseJsonBool(v, ec.fieldPath("{s}.enabled", .{np}), ec)) |b| frpc_node.enabled = b;
                     }
@@ -954,6 +970,10 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
                     if (node_obj.object.get("dashboard_addr")) |v| {
                         if (parseJsonString(v, ec.fieldPath("{s}.dashboard_addr", .{np}), ec)) |s|
                             frps_node.dashboard_addr = types.dupeIfNonEmpty(a, s) catch null;
+                    }
+                    if (node_obj.object.get("dashboard_port")) |v| {
+                        if (parseJsonPort(v, ec.fieldPath("{s}.dashboard_port", .{np}), ec)) |p|
+                            frps_node.dashboard_port = p;
                     }
                     if (node_obj.object.get("dashboard_user")) |v| {
                         if (parseJsonString(v, ec.fieldPath("{s}.dashboard_user", .{np}), ec)) |s|
@@ -2487,6 +2507,7 @@ test "json: no leak - frps nodes with all optional fields filled" {
         \\      "udp_mux": false,
         \\      "kcp_mux": true,
         \\      "dashboard_addr": "127.0.0.1",
+        \\      "dashboard_port": 7500,
         \\      "dashboard_user": "admin",
         \\      "dashboard_pwd": "admin_pwd",
         \\      "enabled": true
@@ -2503,6 +2524,54 @@ test "json: no leak - frps nodes with all optional fields filled" {
 
     try testing.expect(!ec.hasErrors());
     try testing.expectEqual(@as(u32, 1), cfg.frps_nodes.count());
+    try testing.expectEqual(@as(?u16, 7500), cfg.frps_nodes.get("full").?.dashboard_port);
+}
+
+test "json: parses frpc and frps dashboard fields" {
+    const alloc = testing.allocator;
+    const path = try writeTmpJson(alloc,
+        \\{
+        \\  "projects": [{"target_address": "127.0.0.1", "listen_port": 80, "target_port": 80}],
+        \\  "frpc_nodes": {
+        \\    "cli": {
+        \\      "server": "127.0.0.1",
+        \\      "port": 7000,
+        \\      "dashboard_addr": "127.0.0.1",
+        \\      "dashboard_port": 7400,
+        \\      "dashboard_user": "cuser",
+        \\      "dashboard_pwd": "cpwd"
+        \\    }
+        \\  },
+        \\  "frps_nodes": {
+        \\    "srv": {
+        \\      "bind_port": 7000,
+        \\      "dashboard_addr": "127.0.0.1",
+        \\      "dashboard_port": "7501",
+        \\      "dashboard_user": "suser",
+        \\      "dashboard_pwd": "spwd"
+        \\    }
+        \\  }
+        \\}
+    );
+    defer alloc.free(path);
+
+    var ec = types.ErrorCollector.init(alloc);
+    defer ec.deinit();
+    var cfg = try loadFromJsonFileWithErrors(alloc, path, &ec);
+    defer cfg.deinit(alloc);
+
+    try testing.expect(!ec.hasErrors());
+    const cli = cfg.frpc_nodes.get("cli").?;
+    try testing.expectEqualStrings("127.0.0.1", cli.dashboard_addr.?);
+    try testing.expectEqual(@as(?u16, 7400), cli.dashboard_port);
+    try testing.expectEqualStrings("cuser", cli.dashboard_user.?);
+    try testing.expectEqualStrings("cpwd", cli.dashboard_pwd.?);
+
+    const srv = cfg.frps_nodes.get("srv").?;
+    try testing.expectEqualStrings("127.0.0.1", srv.dashboard_addr.?);
+    try testing.expectEqual(@as(?u16, 7501), srv.dashboard_port);
+    try testing.expectEqualStrings("suser", srv.dashboard_user.?);
+    try testing.expectEqualStrings("spwd", srv.dashboard_pwd.?);
 }
 
 test "json: no leak - large number of invalid projects" {

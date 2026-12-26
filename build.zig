@@ -1080,6 +1080,8 @@ fn addCombinedGoLib(
     frpc: bool,
     ddns: bool,
     frps: bool,
+    frpc_dashboard: bool,
+    frps_dashboard: bool,
 ) LibResult {
     // Determine build tags based on feature flags
     // Handle all possible combinations of frpc, ddns, and frps
@@ -1100,6 +1102,12 @@ fn addCombinedGoLib(
     }
     if (frps) {
         tag_parts.append(b.allocator, "libfrps") catch @panic("OOM");
+    }
+    if (frpc_dashboard) {
+        tag_parts.append(b.allocator, "libfrpc_dashboard") catch @panic("OOM");
+    }
+    if (frps_dashboard) {
+        tag_parts.append(b.allocator, "libfrps_dashboard") catch @panic("OOM");
     }
 
     const tags = std.mem.join(b.allocator, ",", tag_parts.items) catch @panic("OOM");
@@ -1365,6 +1373,77 @@ fn addCBindings(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.l
     }
 }
 
+const frp_dashboard_release_tag = "v0.72.1-embed";
+const frpc_dashboard_zip_sha256 = "99a1af2cec693df1229e685924331da579fb23a547deac738ad85d458111e996";
+const frps_dashboard_zip_sha256 = "62065127012741dd5b916110be9d6bc807031a0362c64efea8260c5e7ee8aa7b";
+
+fn fileSha256Matches(b: *std.Build, path: []const u8, expected_hex: []const u8) bool {
+    const data = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.allocator, .limited(32 * 1024 * 1024)) catch return false;
+    defer b.allocator.free(data);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    const actual_hex = std.fmt.bytesToHex(digest, .lower);
+    return std.mem.eql(u8, &actual_hex, expected_hex);
+}
+
+fn ensureDashboardArchive(b: *std.Build, role: []const u8, expected_sha256: []const u8) []const u8 {
+    const asset_name = b.fmt("{s}-dashboard.zip", .{role});
+    const cache_dir = toolCachePath(b, &.{"dashboard-assets"});
+    const cached_path = b.pathJoin(&.{ cache_dir, asset_name });
+
+    if (fileSha256Matches(b, cached_path, expected_sha256)) {
+        std.debug.print("Using cached dashboard archive: {s}\n", .{cached_path});
+        return cached_path;
+    }
+
+    std.Io.Dir.cwd().createDirPath(b.graph.io, cache_dir) catch @panic("Failed to create dashboard asset cache directory");
+    std.Io.Dir.cwd().deleteFile(b.graph.io, cached_path) catch {};
+
+    const url = b.fmt(
+        "https://github.com/LazuliKao/frp/releases/download/{s}/{s}",
+        .{ frp_dashboard_release_tag, asset_name },
+    );
+    std.debug.print("Downloading {s} from {s}...\n", .{ asset_name, url });
+    downloadFileWithFallback(b, b.graph.host.result.os.tag, url, cached_path);
+
+    if (!fileSha256Matches(b, cached_path, expected_sha256)) {
+        std.Io.Dir.cwd().deleteFile(b.graph.io, cached_path) catch {};
+        std.process.fatal(
+            "SHA-256 mismatch for downloaded dashboard archive '{s}' (expected {s}).",
+            .{ asset_name, expected_sha256 },
+        );
+    }
+    return cached_path;
+}
+
+fn createDashboardAssetsModule(
+    b: *std.Build,
+    role: []const u8,
+    enabled: bool,
+    zip_path_opt: ?[]const u8,
+    expected_sha256: []const u8,
+) *std.Build.Module {
+    const wf = b.addWriteFiles();
+    if (!enabled) {
+        const src = wf.add(b.fmt("{s}_dashboard_assets.zig", .{role}), "pub const data: []const u8 = &.{};\n");
+        return b.createModule(.{ .root_source_file = src });
+    }
+    const zip_path = if (zip_path_opt) |override| blk: {
+        if (!pathExists(b, override)) {
+            std.process.fatal("Dashboard archive not found for {s}: '{s}'", .{ role, override });
+        }
+        break :blk override;
+    } else ensureDashboardArchive(b, role, expected_sha256);
+
+    const asset_name = b.fmt("{s}-dashboard.zip", .{role});
+    _ = wf.addCopyFile(.{ .cwd_relative = zip_path }, asset_name);
+    const src = wf.add(
+        b.fmt("{s}_dashboard_assets.zig", .{role}),
+        b.fmt("pub const data: []const u8 = @embedFile(\"{s}\");\n", .{asset_name}),
+    );
+    return b.createModule(.{ .root_source_file = src });
+}
+
 pub fn build(b: *std.Build) void {
     // Discovery, downloads, and wrapper generation have configure-time side effects.
     b.graph.poisonCache();
@@ -1385,6 +1464,22 @@ pub fn build(b: *std.Build) void {
 
     const frps = b.option(bool, "frps", "FRP Server Support") orelse false;
     options.addOption(bool, "frps_mode", frps);
+
+    const frpc_dashboard = b.option(bool, "frpc_dashboard", "Embed FRPC Dashboard web assets") orelse false;
+    options.addOption(bool, "frpc_dashboard_mode", frpc_dashboard);
+
+    const frps_dashboard = b.option(bool, "frps_dashboard", "Embed FRPS Dashboard web assets") orelse false;
+    options.addOption(bool, "frps_dashboard_mode", frps_dashboard);
+
+    const frpc_dashboard_zip = b.option([]const u8, "frpc_dashboard_zip", "Path to Store-mode frpc-dashboard.zip");
+    const frps_dashboard_zip = b.option([]const u8, "frps_dashboard_zip", "Path to Store-mode frps-dashboard.zip");
+
+    if (frpc_dashboard and !frpc) {
+        std.process.fatal("-Dfrpc_dashboard=true requires -Dfrpc=true.", .{});
+    }
+    if (frps_dashboard and !frps) {
+        std.process.fatal("-Dfrps_dashboard=true requires -Dfrps=true.", .{});
+    }
 
     const rathole_client = b.option(bool, "rathole_client", "Rathole Client Support") orelse false;
     options.addOption(bool, "rathole_client_mode", rathole_client);
@@ -1428,8 +1523,10 @@ pub fn build(b: *std.Build) void {
         addRatholeLibrary(b, target, optimize)
     else
         null;
+    const frpc_assets_mod = createDashboardAssetsModule(b, "frpc", frpc_dashboard, frpc_dashboard_zip, frpc_dashboard_zip_sha256);
+    const frps_assets_mod = createDashboardAssetsModule(b, "frps", frps_dashboard, frps_dashboard_zip, frps_dashboard_zip_sha256);
     const golibs = if (frpc or ddns or frps)
-        addCombinedGoLib(b, target, optimize, frpc, ddns, frps)
+        addCombinedGoLib(b, target, optimize, frpc, ddns, frps, frpc_dashboard, frps_dashboard)
     else
         null;
 
@@ -1457,6 +1554,8 @@ pub fn build(b: *std.Build) void {
         mod.unwind_tables = .none;
     }
     mod.addImport("build_options", options_mod);
+    mod.addImport("frpc_dashboard_assets", frpc_assets_mod);
+    mod.addImport("frps_dashboard_assets", frps_assets_mod);
 
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
@@ -1498,6 +1597,8 @@ pub fn build(b: *std.Build) void {
                 // importing modules from different packages).
                 .{ .name = "portweaver", .module = mod },
                 .{ .name = "build_options", .module = options_mod },
+                .{ .name = "frpc_dashboard_assets", .module = frpc_assets_mod },
+                .{ .name = "frps_dashboard_assets", .module = frps_assets_mod },
             },
         }),
     });
@@ -1616,6 +1717,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "build_options", .module = options_mod },
+                .{ .name = "frpc_dashboard_assets", .module = frpc_assets_mod },
+                .{ .name = "frps_dashboard_assets", .module = frps_assets_mod },
             },
         }),
     });
@@ -1678,6 +1781,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "portweaver", .module = mod },
                 .{ .name = "build_options", .module = options_mod },
+                .{ .name = "frpc_dashboard_assets", .module = frpc_assets_mod },
+                .{ .name = "frps_dashboard_assets", .module = frps_assets_mod },
             },
         }),
     });

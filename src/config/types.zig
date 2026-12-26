@@ -187,14 +187,32 @@ pub const FrpcNode = struct {
     use_compression: bool = true,
     /// 是否启用传输层 TLS (FRP v1: Transport.TLS.Enable, default: true)
     tls_enable: bool = true,
+    // === WebServerConfig fields (flattened) ===
+    /// Dashboard/管理界面地址 (FRP v1: WebServer.Addr)
+    dashboard_addr: ?[]const u8 = null,
+    /// Dashboard/管理界面端口 (FRP v1: WebServer.Port)
+    dashboard_port: ?u16 = null,
+    /// Dashboard 用户名 (FRP v1: WebServer.User)
+    dashboard_user: ?[]const u8 = null,
+    /// Dashboard 密码 (FRP v1: WebServer.Password)
+    dashboard_pwd: ?[]const u8 = null,
     source: FrpNodeConfigSource = .{},
 
     pub fn deinit(self: *FrpcNode, allocator: std.mem.Allocator) void {
         if (self.server.len != 0) allocator.free(self.server);
         if (self.token.len != 0) allocator.free(self.token);
         if (self.log_level.len != 0) allocator.free(self.log_level);
+        if (self.dashboard_addr) |s| allocator.free(s);
+        if (self.dashboard_user) |s| allocator.free(s);
+        if (self.dashboard_pwd) |s| allocator.free(s);
         self.source.deinit(allocator);
         self.* = undefined;
+    }
+
+    fn eqlOptionalSlices(a: ?[]const u8, b: ?[]const u8) bool {
+        if (a == null and b == null) return true;
+        if (a == null or b == null) return false;
+        return std.mem.eql(u8, a.?, b.?);
     }
 
     pub fn eql(a: @This(), b: @This()) bool {
@@ -206,6 +224,10 @@ pub const FrpcNode = struct {
             a.use_encryption == b.use_encryption and
             a.use_compression == b.use_compression and
             a.tls_enable == b.tls_enable and
+            eqlOptionalSlices(a.dashboard_addr, b.dashboard_addr) and
+            a.dashboard_port == b.dashboard_port and
+            eqlOptionalSlices(a.dashboard_user, b.dashboard_user) and
+            eqlOptionalSlices(a.dashboard_pwd, b.dashboard_pwd) and
             a.source.eql(b.source);
     }
 };

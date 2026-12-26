@@ -118,7 +118,20 @@ fn getOrCreateClient(
         .builtin => blk: {
             const token_opt: ?[]const u8 = if (node.token.len == 0) null else node.token;
             const log_level_opt: ?[]const u8 = if (node.log_level.len == 0) null else node.log_level;
-            break :blk try libfrp.FrpcClient.init(allocator, node.server, node.port, token_opt, log_level_opt, node_name, node.use_encryption, node.use_compression, node.tls_enable);
+            break :blk try libfrp.FrpcClient.initWithConfig(allocator, .{
+                .server_addr = node.server,
+                .server_port = node.port,
+                .token = token_opt,
+                .log_level = log_level_opt,
+                .client_name = node_name,
+                .use_encryption = node.use_encryption,
+                .use_compression = node.use_compression,
+                .tls_enable = node.tls_enable,
+                .dashboard_addr = node.dashboard_addr,
+                .dashboard_port = node.dashboard_port,
+                .dashboard_user = node.dashboard_user,
+                .dashboard_pwd = node.dashboard_pwd,
+            });
         },
         .external_file => blk: {
             if (contents) |provided| {

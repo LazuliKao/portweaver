@@ -744,6 +744,17 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
                 frpc_node.use_compression = try types.parseBool(opt_val);
             } else if (std.mem.eql(u8, opt_name, "tls_enable")) {
                 frpc_node.tls_enable = try types.parseBool(opt_val);
+            } else if (std.mem.eql(u8, opt_name, "dashboard_addr")) {
+                const trimmed = std.mem.trim(u8, opt_val, " \t\r\n");
+                if (trimmed.len > 0) frpc_node.dashboard_addr = try allocator.dupe(u8, trimmed);
+            } else if (std.mem.eql(u8, opt_name, "dashboard_port")) {
+                frpc_node.dashboard_port = std.fmt.parseUnsigned(u16, std.mem.trim(u8, opt_val, " \t\r\n"), 10) catch null;
+            } else if (std.mem.eql(u8, opt_name, "dashboard_user")) {
+                const trimmed = std.mem.trim(u8, opt_val, " \t\r\n");
+                if (trimmed.len > 0) frpc_node.dashboard_user = try allocator.dupe(u8, trimmed);
+            } else if (std.mem.eql(u8, opt_name, "dashboard_pwd")) {
+                const trimmed = std.mem.trim(u8, opt_val, " \t\r\n");
+                if (trimmed.len > 0) frpc_node.dashboard_pwd = try allocator.dupe(u8, trimmed);
             } else if (std.mem.eql(u8, opt_name, "enabled")) {
                 frpc_node.enabled = try types.parseBool(opt_val);
             } else if (std.mem.eql(u8, opt_name, "config_mode")) {
