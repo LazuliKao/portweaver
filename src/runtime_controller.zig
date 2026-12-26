@@ -283,12 +283,12 @@ pub const RuntimeController = struct {
             self.last_apply.status = .degraded;
             self.last_apply.failed_components += 1;
         }
-        if (build_options.ddns_mode) {
+        if (build_options.ddns_mode and self.current_config.ddns_enabled) {
             ddns_manager.applyConfig(self.allocator, self.current_config.ddns_configs) catch |err| {
                 std.log.warn("Failed to apply DDNS configuration: {any}", .{err});
             };
         }
-        if (build_options.frps_mode) {
+        if (build_options.frps_mode and self.current_config.frps_enabled) {
             frps_forward.startConfiguredServers(self.allocator, &self.current_config.frps_nodes, &external) catch |err| {
                 std.log.warn("Failed to start configured FRPS servers: {any}", .{err});
             };
@@ -388,7 +388,7 @@ pub const RuntimeController = struct {
                     std.log.warn("ubus: failed to restart project {d}: {any}", .{ id, err });
                 };
             }
-            if (build_options.frpc_mode) {
+            if (build_options.frpc_mode and self.controller.current_config.frpc_enabled) {
                 var external = external_config.Contents.init(self.controller.allocator);
                 defer external.deinit();
                 external.load(&self.controller.current_config, .lenient) catch |err| {
@@ -466,14 +466,14 @@ pub const RuntimeController = struct {
             }
             startForwardingForHandle(handle, &self.app_loop_manager);
             if (handle.getProjectRuntimeInfo().active_ports > 0) has_app_forward = true;
-            if (build_options.frpc_mode) {
+            if (build_options.frpc_mode and self.current_config.frpc_enabled) {
                 frpc_forward.startForwarding(handle, &self.current_config.frpc_nodes, external) catch |err| {
                     frpc_failed = true;
                     std.log.err("Failed to start FRPC forwarding for project {d} ({s}): {any}", .{ handle.id + 1, handle.cfg.remark, err });
                 };
             }
         }
-        if (build_options.frpc_mode) {
+        if (build_options.frpc_mode and self.current_config.frpc_enabled) {
             frpc_forward.startConfiguredClients(&self.current_config.frpc_nodes, external) catch |err| {
                 frpc_failed = true;
                 std.log.warn("Failed to start configured FRPC clients: {any}", .{err});
@@ -556,8 +556,8 @@ pub const RuntimeController = struct {
         }
 
         // Servers must be up before the clients that dial them are started.
-        if (build_options.frps_mode) frps_failed = activateFrpsNodes(self.allocator, old_cfg, new_cfg, &plan.frps_affected, &plan.external) != 0 or frps_failed;
-        if (build_options.frpc_mode) {
+        if (build_options.frps_mode and new_cfg.frps_enabled) frps_failed = activateFrpsNodes(self.allocator, old_cfg, new_cfg, &plan.frps_affected, &plan.external) != 0 or frps_failed;
+        if (build_options.frpc_mode and new_cfg.frpc_enabled) {
             for (self.handles.items) |handle| {
                 if (!handle.cfg.enabled) continue;
                 frpc_forward.startForwardingForNodes(handle, &new_cfg.frpc_nodes, &plan.frpc_affected, &plan.external) catch |err| {
@@ -569,8 +569,8 @@ pub const RuntimeController = struct {
                 frpc_failed = true;
                 std.log.warn("Reload: failed to start affected FRPC clients: {any}", .{err});
             };
-            self.frpc_config_applied = !frpc_failed;
         }
+        self.frpc_config_applied = !frpc_failed;
 
         if (rathole_enabled) rathole_failed = rathole_forward.start_changed(self.allocator, new_cfg, &plan.external) != 0;
         const full_firewall = !self.firewall_config_applied or old_cfg.use_nftables != new_cfg.use_nftables;
@@ -580,10 +580,14 @@ pub const RuntimeController = struct {
             true;
         const firewall_failed = !self.firewall_config_applied;
         if (build_options.ddns_mode) {
-            ddns_manager.applyConfig(self.allocator, new_cfg.ddns_configs) catch |err| {
-                ddns_failed = true;
-                std.log.warn("Reload: failed to apply DDNS config: {any}", .{err});
-            };
+            if (new_cfg.ddns_enabled) {
+                ddns_manager.applyConfig(self.allocator, new_cfg.ddns_configs) catch |err| {
+                    ddns_failed = true;
+                    std.log.warn("Reload: failed to apply DDNS config: {any}", .{err});
+                };
+            } else {
+                ddns_manager.deinit(self.allocator);
+            }
         }
         if (!self.log_config_applied or !old_cfg.log_config.eql(new_cfg.log_config)) {
             if (file_log.replaceGlobalFileLogger(self.allocator, new_cfg.log_config)) |_| {
@@ -936,7 +940,9 @@ const ProjectReloadPlan = struct {
         try external.collectChanged(&controller.external_digests, .frps, &frps_affected);
         try external.collectChanged(&controller.external_digests, .rathole_client, &rathole_client_affected);
         try external.collectChanged(&controller.external_digests, .rathole_server, &rathole_server_affected);
-        if (build_options.frpc_mode and !controller.frpc_config_applied) {
+        if (build_options.frpc_mode and
+            (!controller.frpc_config_applied or controller.current_config.frpc_enabled != new_cfg.frpc_enabled))
+        {
             try collectAllFrpcNodes(&frpc_affected, &controller.current_config);
             try collectAllFrpcNodes(&frpc_affected, new_cfg);
         }
@@ -1179,10 +1185,11 @@ fn releaseFrpsNodes(
     new_cfg: *const config.Config,
     affected: *const StringSet,
 ) u32 {
+    if (!old_cfg.frps_enabled) return 0;
     var failures: u32 = 0;
     var old_it = old_cfg.frps_nodes.iterator();
     while (old_it.next()) |entry| {
-        const replacement = new_cfg.frps_nodes.get(entry.key_ptr.*);
+        const replacement = if (new_cfg.frps_enabled) new_cfg.frps_nodes.get(entry.key_ptr.*) else null;
         if (!entry.value_ptr.enabled) continue;
         if (affected.contains(entry.key_ptr.*)) {
             if (!frps_forward.removeServer(entry.key_ptr.*)) failures += 1;

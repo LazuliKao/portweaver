@@ -962,6 +962,9 @@ pub const Config = struct {
     use_nftables: bool = false,
     /// JSON 模式下是否启用配置文件监听自动重载（默认关闭）
     watch: bool = false,
+    ddns_enabled: bool = true,
+    frpc_enabled: bool = true,
+    frps_enabled: bool = true,
     /// 外置 FRP 文件的可信根目录。null 使用 DEFAULT_FRP_CONFIG_ROOT。
     frp_config_root: ?[]const u8 = null,
     log_config: file_log.LogConfig,
@@ -1052,6 +1055,9 @@ pub const Config = struct {
         return a.app_forward_loop_mode == b.app_forward_loop_mode and
             a.use_nftables == b.use_nftables and
             a.watch == b.watch and
+            a.ddns_enabled == b.ddns_enabled and
+            a.frpc_enabled == b.frpc_enabled and
+            a.frps_enabled == b.frps_enabled and
             eqlOptionalString(a.frp_config_root, b.frp_config_root) and
             a.log_config.eql(b.log_config) and
             PortMapping.eqlSlice(Project, a.projects, b.projects) and

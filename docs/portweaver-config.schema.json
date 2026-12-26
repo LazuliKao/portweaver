@@ -18,6 +18,11 @@
           },
           "type": "array"
         },
+        "ddns_enabled": {
+          "default": true,
+          "description": "Enable all configured DDNS instances that are individually enabled.",
+          "type": "boolean"
+        },
         "flush_interval_ms": {
           "description": "Flush interval in milliseconds",
           "type": "number"
@@ -31,12 +36,22 @@
           ],
           "type": "string"
         },
+        "frpc_enabled": {
+          "default": true,
+          "description": "Enable FRP clients, including project-defined tunnels.",
+          "type": "boolean"
+        },
         "frpc_nodes": {
           "additionalProperties": {
             "$ref": "#/definitions/FrpcNode"
           },
           "description": "FRP client nodes (key is node name)",
           "type": "object"
+        },
+        "frps_enabled": {
+          "default": true,
+          "description": "Enable all FRP servers that are individually enabled.",
+          "type": "boolean"
         },
         "frps_nodes": {
           "additionalProperties": {

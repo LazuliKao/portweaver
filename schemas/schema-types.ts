@@ -223,6 +223,12 @@ export interface PortWeaverConfigObject {
   max_log_size?: number;
   max_log_files?: number;
   flush_interval_ms?: number;
+  /** Enable all configured DDNS instances that are individually enabled. @default true */
+  ddns_enabled?: boolean;
+  /** Enable FRP clients, including project-defined tunnels. @default true */
+  frpc_enabled?: boolean;
+  /** Enable all FRP servers that are individually enabled. @default true */
+  frps_enabled?: boolean;
   /** Port forwarding projects */
   projects: Project[];
   /** FRP client nodes (key is node name) */

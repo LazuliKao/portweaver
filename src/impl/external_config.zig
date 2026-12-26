@@ -129,8 +129,8 @@ pub const Contents = struct {
     /// `strict` mode and skipped with a warning in `lenient` mode.
     pub fn load(self: *Contents, cfg: *const config_types.Config, mode: Mode) !void {
         const root = cfg.frpConfigRoot();
-        if (build_options.frpc_mode) try self.loadNodes(.frpc, &cfg.frpc_nodes, root, mode);
-        if (build_options.frps_mode) try self.loadNodes(.frps, &cfg.frps_nodes, root, mode);
+        if (build_options.frpc_mode and cfg.frpc_enabled) try self.loadNodes(.frpc, &cfg.frpc_nodes, root, mode);
+        if (build_options.frps_mode and cfg.frps_enabled) try self.loadNodes(.frps, &cfg.frps_nodes, root, mode);
         if (build_options.rathole_client_mode) try self.loadNodes(.rathole_client, &cfg.rathole_client_nodes, root, mode);
         if (build_options.rathole_server_mode) try self.loadNodes(.rathole_server, &cfg.rathole_server_nodes, root, mode);
     }

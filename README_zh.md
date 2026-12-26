@@ -53,6 +53,10 @@ alidns, aliesa, tencentcloud, trafficroute, dnspod, dnsla, desec, cloudflare, hu
 
 完整配置示例请参考 [docs/example_config.json](docs/example_config.json)。
 
+`ddns_enabled`、`frpc_enabled` 和 `frps_enabled` 分别控制 DDNS、FRP 客户端（包括转发项目内的隧道）和 FRP 服务器。
+在 JSON 对象顶层使用布尔值（例如 `{"projects": [], "frpc_enabled": false}`）；在 UCI 的 `config global 'global'` 下使用 `0` 或 `1`。
+未设置时默认开启。重载配置后，关闭总开关会停止对应功能，并保留各条目的配置及其启用状态。
+
 ## 编译
 
 需要 Zig 0.17.0 或更新版本。Zig 0.17 的优化模式名称为 `debug`、`safe`、`fast` 和 `small`。

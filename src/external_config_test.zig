@@ -822,6 +822,74 @@ fn addBuiltinFrpcNode(
     });
 }
 
+fn make_feature_switch_config(allocator: std.mem.Allocator, frpc_enabled: bool, frps_enabled: bool, ddns_enabled: bool) !config.Config {
+    var cfg = try makeBaseConfig(allocator);
+    errdefer cfg.deinit(allocator);
+    cfg.frpc_enabled = frpc_enabled;
+    cfg.frps_enabled = frps_enabled;
+    cfg.ddns_enabled = ddns_enabled;
+    try addBuiltinFrpsNode(allocator, &cfg.frps_nodes, "srv", 23000, "switch-test");
+    try addBuiltinFrpcNode(allocator, &cfg.frpc_nodes, "cli", "127.0.0.1", 23000, "switch-test", true);
+    try addSingleTunnelProject(allocator, &cfg, "switch-tunnel", "cli", 23001);
+    const project = &cfg.projects[0];
+    project.enable_app_forward = true;
+    const app_listen_port = try allocator.dupe(u8, "23002");
+    allocator.free(project.port_mappings[0].listen_port);
+    project.port_mappings[0].listen_port = app_listen_port;
+    const source: config.DdnsConfig = .{
+        .name = "switch-test",
+        .dns_provider = "alidns",
+        .ipv4 = .{ .enable = false },
+        .ipv6 = .{ .enable = false },
+    };
+    const ddns_cfg = try allocator.alloc(config.DdnsConfig, 1);
+    errdefer allocator.free(ddns_cfg);
+    ddns_cfg[0] = try source.clone(allocator);
+    cfg.ddns_configs = ddns_cfg;
+    return cfg;
+}
+
+test "full chain: global feature switches stop and restore only their own services" {
+    if (!build_options.frpc_mode or !build_options.frps_mode or !build_options.ddns_mode) return error.SkipZigTest;
+    const ddns = @import("impl/ddns_manager.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var echo = EchoServer{ .port = echo_port };
+    try echo.start();
+    defer echo.shutdown();
+    var controller = try runtime_controller.RuntimeController.init(allocator, try make_feature_switch_config(allocator, false, false, false));
+    defer controller.deinit();
+    _ = try controller.start();
+    try waitForTunnel(23002, "app-forward-at-startup");
+    try waitForRefused(23000);
+    try testing.expect(!frpc_forward.hasStartedServices());
+    try testing.expect(!ddns.hasStartedServices());
+
+    for ([_]struct { frpc: bool, frps: bool, ddns: bool }{
+        .{ .frpc = true, .frps = true, .ddns = true },
+        .{ .frpc = false, .frps = true, .ddns = true },
+        .{ .frpc = true, .frps = true, .ddns = false },
+        .{ .frpc = false, .frps = false, .ddns = true },
+        .{ .frpc = true, .frps = true, .ddns = true },
+    }) |flags| {
+        var candidate = try make_feature_switch_config(allocator, flags.frpc, flags.frps, flags.ddns);
+        const report = controller.applyConfig(&candidate);
+        // UCI builds may run without an OpenWrt firewall on the test host.
+        if (build_options.uci_mode) {
+            try testing.expect(report.status != .rejected);
+        } else {
+            try testing.expectEqual(runtime_controller.ApplyStatus.success, report.status);
+        }
+        try testing.expectEqual(@as(u32, 0), report.changed_projects);
+        try waitForTunnel(23002, "app-forward-after-reload");
+        if (flags.frps) try waitForConnect(23000) else try waitForRefused(23000);
+        if (flags.frpc) try waitForTunnel(23001, "frp-tunnel-after-reload") else try waitForRefused(23001);
+        try testing.expectEqual(flags.ddns, ddns.hasStartedServices());
+    }
+}
+
 test "full chain: builtin transport TLS options control plaintext and forced-TLS connections" {
     if (build_options.frpc_mode and build_options.frps_mode) {
         const backing = testing.allocator;

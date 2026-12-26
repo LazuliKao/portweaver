@@ -257,6 +257,8 @@ See [docs/APP_FORWARD.md](docs/APP_FORWARD.md) for app-layer forwarding document
 
 The JSON configuration schema is documented at [docs/portweaver-config.schema.json](docs/portweaver-config.schema.json).
 
+The global `ddns_enabled`, `frpc_enabled`, and `frps_enabled` switches independently control DDNS, FRP clients (including project tunnels), and FRP servers. Set them to JSON booleans at the top level (for example, `{"projects": [], "frpc_enabled": false}`) or to `0`/`1` under UCI's `config global 'global'` section. Each defaults to enabled when omitted. Reloading with a switch off stops that feature and preserves its entries and their individual `enabled` settings.
+
 ### DDNS Providers
 
 25 DNS providers are supported: `alidns`, `aliesa`, `tencentcloud`, `trafficroute`, `dnspod`, `dnsla`, `desec`, `cloudflare`, `huaweicloud`, `callback`, `baiducloud`, `porkbun`, `godaddy`, `namecheap`, `namesilo`, `vercel`, `dynadot`, `dynv6`, `spaceship`, `nowcn`, `eranet`, `gcore`, `edgeone`, `nsone`, `name_com`.

@@ -313,6 +313,9 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
     var app_forward_loop_mode: types.LoopMode = .per_project;
     var use_nftables: bool = false;
     var watch: bool = false;
+    var ddns_enabled = true;
+    var frpc_enabled = true;
+    var frps_enabled = true;
 
     std.Io.Dir.cwd().access(compat.io(), path, .{}) catch |err| {
         std.log.debug("File not found: {s}", .{path});
@@ -386,6 +389,15 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
             if (parseJsonBool(v, ec.fieldPath("watch", .{}), ec)) |b| {
                 watch = b;
             }
+        }
+        if (obj.get("ddns_enabled")) |v| {
+            if (parseJsonBool(v, ec.fieldPath("ddns_enabled", .{}), ec)) |b| ddns_enabled = b;
+        }
+        if (obj.get("frpc_enabled")) |v| {
+            if (parseJsonBool(v, ec.fieldPath("frpc_enabled", .{}), ec)) |b| frpc_enabled = b;
+        }
+        if (obj.get("frps_enabled")) |v| {
+            if (parseJsonBool(v, ec.fieldPath("frps_enabled", .{}), ec)) |b| frps_enabled = b;
         }
     }
 
@@ -1294,6 +1306,9 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
         .app_forward_loop_mode = app_forward_loop_mode,
         .use_nftables = use_nftables,
         .watch = watch,
+        .ddns_enabled = ddns_enabled,
+        .frpc_enabled = frpc_enabled,
+        .frps_enabled = frps_enabled,
         .log_config = log_config,
         .projects = list.items,
         .frpc_nodes = frpc_nodes,
@@ -1323,6 +1338,9 @@ pub fn loadFromJsonFileWithErrors(allocator: std.mem.Allocator, path: []const u8
         .app_forward_loop_mode = app_forward_loop_mode,
         .use_nftables = use_nftables,
         .watch = watch,
+        .ddns_enabled = ddns_enabled,
+        .frpc_enabled = frpc_enabled,
+        .frps_enabled = frps_enabled,
         .log_config = log_config,
         .projects = list.toOwnedSlice(a) catch return error.OutOfMemory,
         .frpc_nodes = frpc_nodes,
@@ -1387,6 +1405,28 @@ test "json: minimal valid config" {
     try testing.expectEqual(@as(u16, 80), cfg.projects[0].target_port);
     try testing.expectEqual(types.Protocol.tcp, cfg.projects[0].protocol);
     try testing.expect(cfg.projects[0].enable_app_forward);
+    try testing.expect(cfg.ddns_enabled and cfg.frpc_enabled and cfg.frps_enabled);
+}
+
+test "json: global feature switches are independent of node flags" {
+    const alloc = testing.allocator;
+    const path = try writeTmpJson(alloc,
+        \\{
+        \\  "projects": [],
+        \\  "ddns_enabled": false,
+        \\  "frpc_enabled": true,
+        \\  "frps_enabled": false,
+        \\  "frpc_nodes": {"client": {"enabled": false, "server": "localhost", "port": 7000}},
+        \\  "frps_nodes": {"server": {"enabled": true}}
+        \\}
+    );
+    defer alloc.free(path);
+    var cfg = try loadFromJsonFile(alloc, path);
+    defer cfg.deinit(alloc);
+
+    try testing.expect(!cfg.ddns_enabled and cfg.frpc_enabled and !cfg.frps_enabled);
+    try testing.expect(!cfg.frpc_nodes.get("client").?.enabled);
+    try testing.expect(cfg.frps_nodes.get("server").?.enabled);
 }
 
 test "json: multiple projects" {

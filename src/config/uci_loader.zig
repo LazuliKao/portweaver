@@ -440,6 +440,9 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
     errdefer log_config.deinit(allocator);
     var app_forward_loop_mode: types.LoopMode = .per_project;
     var use_nftables: bool = false;
+    var ddns_enabled = true;
+    var frpc_enabled = true;
+    var frps_enabled = true;
     var frp_config_root: ?[]const u8 = null;
     errdefer if (frp_config_root) |root| allocator.free(root);
 
@@ -474,6 +477,12 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
                 app_forward_loop_mode = try types.parseLoopMode(opt_val);
             } else if (std.mem.eql(u8, opt_name, "use_nftables")) {
                 use_nftables = try types.parseBool(opt_val);
+            } else if (std.mem.eql(u8, opt_name, "ddns_enabled")) {
+                ddns_enabled = try types.parseBool(opt_val);
+            } else if (std.mem.eql(u8, opt_name, "frpc_enabled")) {
+                frpc_enabled = try types.parseBool(opt_val);
+            } else if (std.mem.eql(u8, opt_name, "frps_enabled")) {
+                frps_enabled = try types.parseBool(opt_val);
             } else if (std.mem.eql(u8, opt_name, "frp_config_root")) {
                 const root = try types.dupeIfNonEmpty(allocator, opt_val);
                 if (frp_config_root) |old_root| allocator.free(old_root);
@@ -1112,6 +1121,9 @@ fn loadCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, package_name
         .log_config = log_config,
         .app_forward_loop_mode = app_forward_loop_mode,
         .use_nftables = use_nftables,
+        .ddns_enabled = ddns_enabled,
+        .frpc_enabled = frpc_enabled,
+        .frps_enabled = frps_enabled,
         .frp_config_root = frp_config_root,
         .projects = projects,
         .frpc_nodes = frpc_nodes,
@@ -1165,6 +1177,8 @@ fn checkLoadedCandidate(allocator: std.mem.Allocator, ctx: uci.UciContext, path:
     try std.testing.expectEqual(false, cfg.frpc_nodes.get("legacy").?.tls_enable);
     try std.testing.expectEqual(@as(?bool, true), cfg.frps_nodes.get("frps").?.tls_force);
     try std.testing.expectEqual(@as(usize, 1), cfg.ddns_configs.len);
+    try std.testing.expect(!cfg.ddns_enabled and !cfg.frpc_enabled and cfg.frps_enabled);
+    try std.testing.expect(cfg.frpc_nodes.get("legacy").?.enabled);
 }
 
 test "libuci candidate ownership at every allocation boundary" {
@@ -1174,6 +1188,9 @@ test "libuci candidate ownership at every allocation boundary" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(std.testing.io, .{ .sub_path = "fixture", .data =
+        \\config global 'global'
+        \\ option ddns_enabled '0'
+        \\ option frpc_enabled '0'
         \\config project 'web'
         \\ option remark 'example'
         \\ option target_address '127.0.0.1'

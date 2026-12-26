@@ -333,6 +333,7 @@ pub fn removeClient(node_name: []const u8) bool {
     const map = if (clients) |*value| value else return true;
     const removed = map.fetchRemove(node_name) orelse return true;
     const holder = removed.value;
+    defer allocator.destroy(holder);
     holder.lock.lockUncancelable(compat.io());
     defer holder.lock.unlock(compat.io());
     var success = true;
@@ -344,7 +345,6 @@ pub fn removeClient(node_name: []const u8) bool {
     }
     holder.client.deinit();
     allocator.free(removed.key);
-    allocator.destroy(holder);
     return success;
 }
 
