@@ -20,7 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+        # Temporarily disable macOS jobs due to hosted runner availability.
+        os: [ubuntu-latest, windows-latest] # macos-latest, macos-15-intel
         backend:
           - libuv
           - asio
@@ -31,10 +32,10 @@ jobs:
         exclude:
           - os: windows-latest
             backend: io_uring
-          - os: macos-latest
-            backend: io_uring
-          - os: macos-15-intel
-            backend: io_uring
+          # - os: macos-latest
+          #   backend: io_uring
+          # - os: macos-15-intel
+          #   backend: io_uring
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -168,12 +169,13 @@ jobs:
 
 
           # macOS
-          - target: x86_64-macos
-            os: macos-latest
-            name: portweaver-macos-x86_64
-          - target: aarch64-macos
-            os: macos-latest
-            name: portweaver-macos-aarch64
+          # Temporarily disabled due to hosted runner availability.
+          # - target: x86_64-macos
+          #   os: macos-latest
+          #   name: portweaver-macos-x86_64
+          # - target: aarch64-macos
+          #   os: macos-latest
+          #   name: portweaver-macos-aarch64
 
           # RISC-V
           - target: riscv64-linux-gnu
