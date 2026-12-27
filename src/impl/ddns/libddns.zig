@@ -1,4 +1,5 @@
 const std = @import("std");
+const signal_compat = @import("../../signal_compat.zig");
 const c = @import("c_golibs");
 
 pub const DdnsError = error{
@@ -154,6 +155,9 @@ pub const DdnsInstance = struct {
     is_running: bool,
 
     pub fn init(allocator: std.mem.Allocator, provider: DnsProvider) !DdnsInstance {
+        // Re-apply on every entry because Zig's test runner re-initializes
+        // std.Io.Threaded between tests, clearing SA_ONSTACK on SIGPIPE/SIGIO.
+        signal_compat.ensureGoSignalHandlersOnStack();
         _ = c.DdnsInit();
 
         const provider_str = provider.toString();
@@ -317,6 +321,7 @@ pub const DdnsInstance = struct {
     }
 
     pub fn startAutoUpdate(self: *DdnsInstance, interval_seconds: u32) !void {
+        signal_compat.ensureGoSignalHandlersOnStack();
         const result = c.DdnsStartAutoUpdate(self.id, @intCast(interval_seconds));
         if (result < 0) {
             return if (result == -3) DdnsError.StartFailed else DdnsError.InvalidInstanceID;

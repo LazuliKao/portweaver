@@ -1,6 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const compat = @import("../../compat.zig");
+const signal_compat = @import("../../signal_compat.zig");
 const c = @import("c_golibs");
 const dashboard_assets = if (build_options.frps_dashboard_mode) @import("frps_dashboard_assets") else struct {};
 
@@ -19,6 +20,10 @@ var frps_init_lock: std.Io.Mutex = .init;
 extern fn FrpsSetEmbeddedAssets(data: ?[*]const u8, length: usize) c_int;
 
 fn ensureFrpsInit() !void {
+    // Re-apply on every entry because Zig's test runner re-initializes
+    // std.Io.Threaded between tests, clearing SA_ONSTACK on SIGPIPE/SIGIO.
+    signal_compat.ensureGoSignalHandlersOnStack();
+
     frps_init_lock.lockUncancelable(compat.io());
     defer frps_init_lock.unlock(compat.io());
 
@@ -229,6 +234,7 @@ pub const FrpsServer = struct {
     }
 
     pub fn start(self: *FrpsServer) !void {
+        signal_compat.ensureGoSignalHandlersOnStack();
         const result = c.FrpsStartServer(self.id);
         if (result < 0) {
             return FrpsError.StartFailed;

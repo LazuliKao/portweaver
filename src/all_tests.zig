@@ -18,6 +18,7 @@ test {
     _ = @import("./file_log.zig");
     _ = @import("./loader/dynamic_lib.zig");
     _ = @import("./process_lock_test.zig");
+    _ = @import("./signal_compat.zig");
     _ = @import("./uci/mod.zig");
     _ = @import("./impl/project_status.zig");
     _ = @import("./impl/frp_common.zig");

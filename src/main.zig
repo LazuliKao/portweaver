@@ -9,6 +9,7 @@ const file_log = @import("file_log.zig");
 const reload = @import("reload.zig");
 const version_info = @import("version_info.zig");
 const RuntimeController = @import("runtime_controller.zig").RuntimeController;
+const signal_compat = @import("signal_compat.zig");
 const libddns = if (build_options.ddns_mode) @import("impl/ddns/libddns.zig") else struct {};
 const wol = if (build_options.wol_mode) @import("impl/wol.zig") else struct {};
 
@@ -69,6 +70,13 @@ fn handleVersionCommand(arena: std.mem.Allocator, json_mode: bool) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
+    // Zig's std.Io.Threaded.init() (invoked by std/start.zig before main)
+    // replaces Go's SA_ONSTACK SIGPIPE/SIGIO handlers with flags=0. Restore
+    // SA_ONSTACK before any Go c-archive code runs. See src/signal_compat.zig.
+    if (build_options.frpc_mode or build_options.frps_mode or build_options.ddns_mode) {
+        signal_compat.ensureGoSignalHandlersOnStack();
+    }
+
     const allocator = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
