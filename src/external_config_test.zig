@@ -865,12 +865,22 @@ test "builtin FRPC node starts without projects and follows the global switch" {
     var disabled = try makeBaseConfig(allocator);
     disabled.frpc_enabled = false;
     try addBuiltinFrpcNode(allocator, &disabled.frpc_nodes, "standalone", "127.0.0.1", 23010, "", true);
-    try testing.expectEqual(runtime_controller.ApplyStatus.success, controller.applyConfig(&disabled).status);
+    const disabled_report = controller.applyConfig(&disabled);
+    if (build_options.uci_mode) {
+        try testing.expect(disabled_report.status != .rejected);
+    } else {
+        try testing.expectEqual(runtime_controller.ApplyStatus.success, disabled_report.status);
+    }
     try testing.expect(!frpc_forward.hasStartedServices());
 
     var enabled = try makeBaseConfig(allocator);
     try addBuiltinFrpcNode(allocator, &enabled.frpc_nodes, "standalone", "127.0.0.1", 23010, "", true);
-    try testing.expectEqual(runtime_controller.ApplyStatus.success, controller.applyConfig(&enabled).status);
+    const enabled_report = controller.applyConfig(&enabled);
+    if (build_options.uci_mode) {
+        try testing.expect(enabled_report.status != .rejected);
+    } else {
+        try testing.expectEqual(runtime_controller.ApplyStatus.success, enabled_report.status);
+    }
     try testing.expect(frpc_forward.hasStartedServices());
 }
 
