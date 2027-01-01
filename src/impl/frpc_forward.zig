@@ -168,7 +168,7 @@ pub fn startConfiguredClients(
     while (it.next()) |entry| {
         const node_name = entry.key_ptr.*;
         const node = entry.value_ptr.*;
-        if (!node.enabled or node.source.mode == .builtin) continue;
+        if (!node.enabled) continue;
         _ = try getOrCreateClient(node_name, node, contents);
     }
     try flushAllClients();
@@ -183,7 +183,7 @@ pub fn startConfiguredClientsForNodes(
     while (it.next()) |entry| {
         const node_name = entry.key_ptr.*;
         const node = nodes.get(node_name) orelse continue;
-        if (!node.enabled or node.source.mode == .builtin) continue;
+        if (!node.enabled) continue;
         _ = try getOrCreateClient(node_name, node, contents);
     }
     try flushClients(node_names);

@@ -190,7 +190,6 @@ pub fn wrapHandler(comptime func: anytype, comptime ArgsType: type, comptime pol
     return struct {
         fn wrapper(ctx: [*c]c.ubus_context, obj: [*c]c.ubus_object, req: [*c]c.ubus_request_data, method: [*c]const u8, msg: [*c]c.blob_attr) callconv(.c) c_int {
             _ = obj;
-            _ = method;
 
             const server = @import("server.zig");
             const state = server.g_state orelse return c.UBUS_STATUS_UNKNOWN_ERROR;
@@ -242,7 +241,7 @@ pub fn wrapHandler(comptime func: anytype, comptime ArgsType: type, comptime pol
                 }
             } else {
                 const args = parseArgs(ArgsType, msg, policy.?) catch |err| {
-                    std.log.warn("ubus argument parsing error: {any}", .{err});
+                    std.log.warn("ubus method {s} argument parsing error: {any}", .{ if (method != null) std.mem.span(method) else "<unknown>", err });
                     return c.UBUS_STATUS_INVALID_ARGUMENT;
                 };
                 if (inner_return_type == void) {

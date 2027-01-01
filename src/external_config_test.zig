@@ -849,6 +849,31 @@ fn make_feature_switch_config(allocator: std.mem.Allocator, frpc_enabled: bool, 
     return cfg;
 }
 
+test "builtin FRPC node starts without projects and follows the global switch" {
+    if (!build_options.frpc_mode) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var initial = try makeBaseConfig(allocator);
+    try addBuiltinFrpcNode(allocator, &initial.frpc_nodes, "standalone", "127.0.0.1", 23010, "", true);
+    var controller = try runtime_controller.RuntimeController.init(allocator, initial);
+    defer controller.deinit();
+    _ = try controller.start();
+    try testing.expect(frpc_forward.hasStartedServices());
+
+    var disabled = try makeBaseConfig(allocator);
+    disabled.frpc_enabled = false;
+    try addBuiltinFrpcNode(allocator, &disabled.frpc_nodes, "standalone", "127.0.0.1", 23010, "", true);
+    try testing.expectEqual(runtime_controller.ApplyStatus.success, controller.applyConfig(&disabled).status);
+    try testing.expect(!frpc_forward.hasStartedServices());
+
+    var enabled = try makeBaseConfig(allocator);
+    try addBuiltinFrpcNode(allocator, &enabled.frpc_nodes, "standalone", "127.0.0.1", 23010, "", true);
+    try testing.expectEqual(runtime_controller.ApplyStatus.success, controller.applyConfig(&enabled).status);
+    try testing.expect(frpc_forward.hasStartedServices());
+}
+
 test "full chain: global feature switches stop and restore only their own services" {
     if (!build_options.frpc_mode or !build_options.frps_mode or !build_options.ddns_mode) return error.SkipZigTest;
     const ddns = @import("impl/ddns_manager.zig");
